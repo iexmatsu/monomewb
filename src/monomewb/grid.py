@@ -27,13 +27,17 @@ _STATUS_BRIGHT: dict[TaskState, int] = {
 
 # 动画 kind：
 #   static  4 点同亮度（lo）
-#   noise   value noise 水波（缓慢随机，治愈）
+#   noise   水波：正弦行波（主体，波在行/列间流动）+ 轻微 value noise 扰动
 #   random  随机亮灭（电子管矩阵，快速）
 #   marquee 正弦跑马灯（4 点依次亮，秩序感）
 #   blink   方波闪烁（4 点同步）
-# (kind, lo, hi, p)：p 含义因 kind 而异（noise=时间速度, random=帧率, marquee=周期秒, blink=频率Hz）
+# (kind, lo, hi, p)：p 含义因 kind 而异（noise=波速(周期/秒), random=帧率, marquee=周期秒, blink=频率Hz）
+#
+# 水波参数（次要状态，刻意低亮度 + 明显流动感）：
+#   lo/hi 压到 1~4，弱于 THINKING(8) / WORKING(12) 与命令键底标(5~8)，避免视觉冲突；
+#   p=1.1 表示每秒约 1.1 个波周期（旧值 0.25 时 1 秒只走 1/4 格，几乎静止）。
 _ANIMATION: dict[TaskState, tuple[str, int, int, float]] = {
-    TaskState.QUEUED: ("noise", 2, 6, 0.25),            # 水波（缓慢治愈）
+    TaskState.QUEUED: ("noise", 1, 4, 1.1),             # 水波（缓慢流动，次要状态）
     TaskState.THINKING: ("random", 0, 8, 6.0),          # 随机亮灭（思考感）
     TaskState.WORKING: ("marquee", 6, 12, 0.6),         # 跑马灯（秩序感）
     TaskState.BLOCKED: ("blink", 0, ALERT_BRIGHT, 1.0), # 慢闪（等待审批）
@@ -80,8 +84,14 @@ def status_brightness(state: TaskState, row: int, col: int, t: float) -> int:
     if kind == "static":
         return lo
     if kind == "noise":
-        n = _value_noise(col * 0.5 + row * 0.35, t * p)
-        return lo + round((hi - lo) * n)
+        # 水波 = 正弦行波（主体）+ 轻微 value noise 扰动。
+        # 行波：相邻行/列相位递进（row*0.22 / col*0.10），视觉上是"波在流动"；
+        #       纯 noise 空间采样是静态的，时间上又慢，看起来像凝固的噪点而非水。
+        # 扰动：保留水的随机感，避免正弦过于机械。
+        wave = math.sin(2.0 * math.pi * (t * p - row * 0.22 - col * 0.10))
+        n = _value_noise(col * 0.5 + row * 0.35, t * p * 0.5)
+        v = (wave + 1.0) * 0.5 * 0.72 + n * 0.28
+        return lo + round((hi - lo) * min(1.0, max(0.0, v)))
     if kind == "random":
         frame = int(t * p)
         r = _hash1(row * 97 + col * 31 + frame * 17)

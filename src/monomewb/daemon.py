@@ -37,7 +37,10 @@ STATE_PATH = os.environ.get(
     os.path.expanduser("~/.workbuddy/monomewb-state.json"),
 )
 POLL_INTERVAL = float(os.environ.get("MONOMEWB_POLL_INTERVAL", "0.1"))
-FPS = float(os.environ.get("MONOMEWB_FPS", "20"))
+# 推帧帧率：动画（尤其水波流动、ERROR 快闪、THINKING 随机亮灭）的平滑度由它决定。
+# 30fps 下每帧 33ms，serialosc OSC 流量约 60 msg/s（每帧 2 个 quad map），实测无压力。
+# 若设备卡顿可下调：set MONOMEWB_FPS=20
+FPS = float(os.environ.get("MONOMEWB_FPS", "30"))
 # CDP 会话同步间隔（秒）：太低频看不到新会话，太高频增加 CDP 开销
 SESSION_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_SESSION_SYNC_INTERVAL", "5.0"))
 

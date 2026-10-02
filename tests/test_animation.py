@@ -16,17 +16,57 @@ def test_static_states_constant_brightness():
 
 
 def test_noise_stays_within_range():
-    # QUEUED 水波（value noise）亮度在 2~6 之间
+    # QUEUED 水波亮度在 1~4 之间（次要状态，刻意压低于 THINKING(8)/WORKING(12)）
     for row in range(4):
         for t in [i * 0.05 for i in range(80)]:
             b = status_brightness(TaskState.QUEUED, row, 0, t)
-            assert 2 <= b <= 6, f"QUEUED row={row} at t={t}: {b} out of [2,6]"
+            assert 1 <= b <= 4, f"QUEUED row={row} at t={t}: {b} out of [1,4]"
 
 
 def test_noise_varies_over_time():
     # 水波亮度应随时间平滑变化（非恒定）
     vals = {status_brightness(TaskState.QUEUED, 0, 0, t) for t in [0.0, 1.0, 2.0, 3.0, 4.0]}
     assert len(vals) > 1, "QUEUED 水波亮度应随时间变化"
+
+
+def test_noise_actually_flows_at_real_frame_rate():
+    """水波在真实帧率下必须明显流动。
+
+    回归：旧参数 p=0.25 时，1 秒只走 1/4 个 noise 格，20fps 下连续 10 帧
+    亮度完全不变（视觉上凝固），已改为正弦行波 + 更快波速。
+    """
+    fps = 20
+    frames = [
+        tuple(status_brightness(TaskState.QUEUED, r, 0, i / fps) for r in range(4))
+        for i in range(fps)  # 1 秒
+    ]
+    changes = sum(1 for a, b in zip(frames, frames[1:]) if a != b)
+    assert changes >= 8, f"1 秒内仅变化 {changes} 帧，水波看起来会像静止"
+
+
+def test_noise_is_dim_than_other_states():
+    """水波峰值应明显低于 THINKING/WORKING，避免次要状态抢视觉焦点。"""
+    peak = max(
+        status_brightness(TaskState.QUEUED, r, 0, i * 0.07)
+        for i in range(40)
+        for r in range(4)
+    )
+    think_peak = max(
+        status_brightness(TaskState.THINKING, r, 0, i * 0.07)
+        for i in range(40)
+        for r in range(4)
+    )
+    assert peak < think_peak, f"水波峰值 {peak} 应低于 THINKING 峰值 {think_peak}"
+
+
+def test_noise_has_spatial_phase_shift():
+    """相邻列应有相位差（波在横向流动），否则整片 grid 会同步闪、不像水。"""
+    t = 3.0
+    col_patterns = [
+        tuple(status_brightness(TaskState.QUEUED, r, c, t) for r in range(4))
+        for c in range(8)
+    ]
+    assert len(set(col_patterns)) >= 4, "各列图案过于一致，缺少横向流动感"
 
 
 def test_random_only_two_levels():

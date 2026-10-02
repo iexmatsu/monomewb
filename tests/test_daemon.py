@@ -105,6 +105,53 @@ def test_speak_command_on_terminal_task():
     assert t.state is TaskState.DONE
 
 
+# ---------- voice（y=5）/ send（y=7）命令键 ----------
+
+def test_voice_command_returns_task_and_no_state_change():
+    t = Task(id="hook:abc", label="a", progress=2, state=TaskState.WORKING)
+    cols = to_cols([t])
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=0, y=5, state=1)  # y=5 语音输入
+    task, action = apply_key_action(cols, ev, mapper)
+    assert task is t
+    assert action == "voice"
+    assert t.state is TaskState.WORKING  # 语音输入不改变状态
+
+
+def test_send_command_returns_task_and_no_state_change():
+    """y=7 发送：必须返回 (task, "send")，否则主循环会因 task is None 丢弃动作。
+
+    回归：apply_key_action 曾缺少 send 分支，导致按 y=7 完全无反应。
+    """
+    t = Task(id="hook:abc", label="a", progress=2, state=TaskState.WORKING)
+    cols = to_cols([t])
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=0, y=7, state=1)  # y=7 发送
+    task, action = apply_key_action(cols, ev, mapper)
+    assert task is t
+    assert action == "send"
+    assert t.state is TaskState.WORKING  # 发送不改 monome 状态（由 hook 驱动）
+
+
+def test_send_command_on_terminal_task():
+    # 终态会话也可发送（切换过去继续对话）
+    t = Task(id="hook:abc", label="a", progress=3, state=TaskState.DONE)
+    cols = to_cols([t])
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=0, y=7, state=1)
+    task, action = apply_key_action(cols, ev, mapper)
+    assert action == "send"
+
+
+def test_send_command_on_idle_task():
+    t = Task(id="hook:abc", label="a", progress=0, state=TaskState.QUEUED)
+    cols = to_cols([t])
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=0, y=7, state=1)
+    task, action = apply_key_action(cols, ev, mapper)
+    assert action == "send"
+
+
 # ---------- to_cols / 排序 ----------
 
 def test_to_cols_maps_tasks_to_columns():

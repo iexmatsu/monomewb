@@ -116,8 +116,8 @@ def apply_key_action(
         return task, "speak"
     if action.kind == "voice":
         return task, "voice"
-    if action.kind == "archive":
-        return task, "archive"
+    if action.kind == "send":
+        return task, "send"
     # select：若任务绑定真实会话（hook 来源），切换 WorkBuddy 焦点
     if action.kind == "select":
         return task, "select"

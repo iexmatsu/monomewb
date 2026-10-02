@@ -1,0 +1,451 @@
+"""常驻守护进程 run loop（契约见 SPEC.md 第 7 章）。
+
+职责：
+- 发现 monome grid（复用 MonomeConnection 握手）。
+- 轮询共享状态文件，变更时渲染并推送到真机 LED。
+- 监听按键，BLOCKED 行按键 -> 审批恢复 -> 回写状态文件。
+
+用法：
+    python -m monomewb.daemon
+
+环境变量：
+    MONOMEWB_STATE_PATH   状态文件路径（默认 ~/.workbuddy/monomewb-state.json）
+    MONOMEWB_POLL_INTERVAL  轮询间隔秒（默认 0.1）
+
+按 Ctrl+C 退出并清屏。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+from .model import Task, TaskState
+from .grid import GridState
+from .keys import KeyEvent, InteractionMapper, to_cols
+from .state import StateFile, StateStore
+from .interactive import MonomeConnection
+from .session_switch import (
+    switch_to, new_conversation, extract_session_id, CdpError,
+    stop_current, voice_input, send_message,
+)
+from .session_sync import sync_from_cdp
+from .tts import speak, stop, is_speaking, get_latest_answer
+
+STATE_PATH = os.environ.get(
+    "MONOMEWB_STATE_PATH",
+    os.path.expanduser("~/.workbuddy/monomewb-state.json"),
+)
+POLL_INTERVAL = float(os.environ.get("MONOMEWB_POLL_INTERVAL", "0.1"))
+FPS = float(os.environ.get("MONOMEWB_FPS", "20"))
+# CDP 会话同步间隔（秒）：太低频看不到新会话，太高频增加 CDP 开销
+SESSION_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_SESSION_SYNC_INTERVAL", "5.0"))
+
+# 日志文件路径：daemon 自己接管 stdout 写文件，不依赖外部重定向。
+# 这样无论前台/后台/脱离式启动，日志句柄都由 daemon 进程持有，稳定不失效。
+LOG_PATH = os.environ.get(
+    "MONOMEWB_LOG",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "daemon.log"),
+)
+
+
+def _install_file_logging() -> None:
+    """让 print 输出同时写日志文件与原始 stdout（若可用）。
+
+    脱离式启动时，外部 `>> daemon.log` 的文件句柄会随父进程退出而失效，
+    导致后续 print 抛 OSError 打断主循环。这里由 daemon 自己持有一个文件句柄，
+    并让 print 优先写文件、原始 stdout 失败时静默，从根本上免疫该问题。
+    """
+    try:
+        log_fh = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        return  # 日志文件不可写则放弃接管，保持默认行为
+
+    orig_out = sys.stdout
+    orig_err = sys.stderr
+
+    class _Tee:
+        def write(self, s):
+            try:
+                log_fh.write(s)
+            except Exception:  # noqa: BLE001 - 日志写失败不影响主循环
+                pass
+            try:
+                return orig_out.write(s)
+            except Exception:  # noqa: BLE001 - 原始 stdout 失效时静默
+                return 0
+
+        def flush(self):
+            try:
+                log_fh.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                orig_out.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    sys.stdout = _Tee()
+    sys.stderr = _Tee()
+    # 保留引用，防止被 GC 回收
+    global _log_fh
+    _log_fh = log_fh
+
+
+
+def apply_key_action(
+    cols: list[Task | None], event: KeyEvent, mapper: InteractionMapper
+) -> tuple[Task | None, str]:
+    """处理按键，返回 (被修改的任务, 动作说明)。
+
+    纯逻辑，便于测试。动作说明用于日志，无动作时返回 (None, "")。
+    new（空列新建）返回 (None, "new")（无任务）。
+    """
+    action = mapper.handle_key(cols, event)
+    if action is None:
+        return None, ""
+    if action.kind == "new":
+        return None, "new"
+    task = cols[action.col]
+    assert task is not None
+    if action.kind == "cancel":
+        task.transition(TaskState.ERROR)
+        return task, "cancel"
+    if action.kind == "speak":
+        return task, "speak"
+    if action.kind == "voice":
+        return task, "voice"
+    if action.kind == "archive":
+        return task, "archive"
+    # select：若任务绑定真实会话（hook 来源），切换 WorkBuddy 焦点
+    if action.kind == "select":
+        return task, "select"
+    return None, ""
+
+
+def handle_speak(task: Task) -> tuple[bool, str]:
+    """处理 speak 动作：toggle 朗读该任务对应会话的最新回答。
+
+    正在朗读 → 停止；否则提取文本并开始朗读。
+    返回 (是否成功, 说明)。无 session_id / 无文本 / SAPI 不可用时安全降级。
+    """
+    session_id = extract_session_id(task.id)
+    if session_id is None:
+        return False, "非会话任务，无法朗读"
+    if is_speaking():
+        stop()
+        return True, "已停止朗读"
+    text = get_latest_answer(session_id)
+    if not text:
+        return False, "无回答文本可朗读"
+    if not speak(text):
+        return False, "朗读启动失败"
+    return True, f"开始朗读 {len(text)} 字"
+
+
+def handle_select(task: Task) -> tuple[bool, str]:
+    """处理 select 动作：切换 WorkBuddy 会话焦点（仅 hook 来源任务）。
+
+    返回 (是否成功, 说明)。CDP 不可用/找不到会话时安全降级，不抛异常。
+    """
+    session_id = extract_session_id(task.id)
+    if session_id is None:
+        return False, "非会话任务，无法切换"
+    try:
+        switch_to(session_id)
+        return True, "切换会话"
+    except CdpError as e:
+        return False, f"切换会话失败: {e}"
+
+
+def handle_new() -> tuple[bool, str]:
+    """处理 new 动作：点击 WorkBuddy「新建任务」，打开新建输入框。
+
+    返回 (是否成功, 说明)。CDP 不可用/找不到按钮时安全降级，不抛异常。
+    """
+    try:
+        new_conversation()
+        return True, "已打开新建输入框"
+    except CdpError as e:
+        return False, f"新建失败: {e}"
+
+
+def handle_cancel(task: Task) -> tuple[bool, str]:
+    """处理 cancel 动作：真正停止 WorkBuddy 任务。
+
+    切到任务对应会话，点击对话框右下角「停止」按钮中断 agent 执行。
+    （此前 cancel 只把 monome 状态标记为 ERROR 快闪，不真正停止任务——
+    这就是"任务没停但状态灯反复闪烁"的根因。）
+
+    返回 (是否成功, 说明)。非会话任务/CDP 不可用/任务未在执行时安全降级。
+    """
+    session_id = extract_session_id(task.id)
+    if session_id is None:
+        return False, "非会话任务"
+    try:
+        switch_to(session_id)  # 切到该会话，才能点到它的停止按钮
+    except CdpError as e:
+        return False, f"切换会话失败: {e}"
+    time.sleep(0.4)  # 等 WorkBuddy 渲染该会话的对话框（停止按钮出现）
+    try:
+        ok = stop_current()
+    except CdpError as e:
+        return False, f"停止失败: {e}"
+    return (True, "已停止任务") if ok else (False, "任务未在执行")
+
+
+def handle_voice(task: Task) -> tuple[bool, str]:
+    """处理 voice 动作：切到任务会话，点「语音输入」按钮（等价 Ctrl+D）。
+
+    用 CDP 点击而非模拟按键，更可靠（不依赖 WorkBuddy 快捷键绑定）。
+    返回 (是否成功, 说明)。非会话任务/CDP 不可用时安全降级。
+    """
+    session_id = extract_session_id(task.id)
+    if session_id is None:
+        return False, "非会话任务"
+    try:
+        switch_to(session_id)  # 切到该会话，语音按钮在其对话框上
+    except CdpError as e:
+        return False, f"切换会话失败: {e}"
+    time.sleep(0.3)  # 等 WorkBuddy 渲染该会话
+    try:
+        result = voice_input()
+    except CdpError as e:
+        return False, f"语音输入失败: {e}"
+    if result == "started":
+        return True, "已开启语音（再按一次确认转写）"
+    if result == "confirmed":
+        return True, "已确认，开始转写"
+    return False, "未找到语音按钮"
+
+
+def handle_send(task: Task) -> tuple[bool, str]:
+    """处理 send 动作：切到任务会话，点击「发送」按钮发送输入框内容。
+
+    使用场景：语音输入（y=5）转写完成后，按 y=7 直接发送消息，
+    无需回到鼠标/键盘。
+    返回 (是否成功, 说明)。非会话任务/CDP 不可用/无发送按钮时安全降级。
+    """
+    session_id = extract_session_id(task.id)
+    if session_id is None:
+        return False, "非会话任务"
+    try:
+        switch_to(session_id)  # 切到该会话，才能点到它的发送按钮
+    except CdpError as e:
+        return False, f"切换会话失败: {e}"
+    time.sleep(0.3)  # 等 WorkBuddy 渲染该会话的对话框
+    try:
+        result = send_message()
+    except CdpError as e:
+        return False, f"发送失败: {e}"
+    if result == "sent":
+        return True, "已发送"
+    if result == "no_send":
+        return False, "无发送按钮（agent 执行中或输入框为空）"
+    if result == "disabled":
+        return False, "发送按钮不可用（输入框为空）"
+    return False, f"发送失败({result})"
+
+
+def play_done_sound() -> None:
+    """任务完成（working→queued，即回答结束）时播放提示音。
+
+    用 winsound 播放系统提示音，SND_ASYNC 异步播放，不阻塞 daemon 主循环。
+    任何失败（无声卡/非 Windows）都静默降级。
+    """
+    try:
+        import winsound
+
+        winsound.PlaySound("SystemAsterisk", winsound.SND_ALIAS | winsound.SND_ASYNC)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _check_done_sound(tasks: list[Task], last_states: dict[str, TaskState]) -> None:
+    """检测任务从 working→queued（回答结束），是则播放提示音。
+
+    每次状态文件变化时调用；随后把 last_states 更新为当前快照，
+    供下一次变化对比。只对「working→queued」这一迁移触发（即 agent 回答结束）。
+    """
+    for t in tasks:
+        prev = last_states.get(t.id)
+        if prev is TaskState.WORKING and t.state is TaskState.QUEUED:
+            play_done_sound()
+    last_states.clear()
+    for t in tasks:
+        last_states[t.id] = t.state
+
+
+def run() -> None:
+    _install_file_logging()
+    store = StateStore(STATE_PATH)
+    grid = GridState()
+    mapper = InteractionMapper()
+    conn: MonomeConnection | None = None
+
+    # 尝试连接设备；失败则降级为仅轮询（不崩溃）
+    try:
+        conn = MonomeConnection()
+        conn.connect()
+        print(
+            f"[daemon] 设备已连接: {conn.dev_id} {conn.dev_type} "
+            f"dev_port={conn.dev_port}",
+            flush=True,
+        )
+    except Exception as e:  # noqa: BLE001 - 设备缺失不应终止 daemon
+        print(f"[daemon] 未发现设备，进入仅轮询模式: {e}", flush=True)
+
+    # 连接后清空 serialosc 积压的旧按键事件（这些是上一个 daemon 期间按的键，
+    # 会转发给新注册的端口，若不清空会在启动时重放、污染状态）
+    if conn is not None:
+        drained = 0
+        while conn.poll_key() is not None:
+            drained += 1
+        if drained:
+            print(f"[daemon] 丢弃 {drained} 条积压按键事件", flush=True)
+
+    def render_and_send(t: float | None = None) -> None:
+        if t is None:
+            grid.render(store.tasks)
+        else:
+            grid.render_frame(store.tasks, t)
+        if conn is not None:
+            try:
+                conn.send_frame(grid.levels)
+            except Exception as e:  # noqa: BLE001 - 发送失败不崩溃（如设备拔除）
+                print(f"[daemon] 发送帧失败（忽略，继续轮询）: {e}", flush=True)
+
+    def refresh_sessions() -> None:
+        """从 CDP 读全部会话并合并进状态文件（显示所有会话）。
+
+        合并前先重读状态文件（拿到 hook/MCP 的最新写入），避免覆盖并发更新。
+        合并保留非 hook 任务 + 现有会话任务的状态；新增会话占位为 THINKING。
+        """
+        latest = StateFile(STATE_PATH).read()
+        merged, changed = sync_from_cdp(latest)
+        if changed:
+            StateFile(STATE_PATH).write(merged)
+            store.last_hash = None  # 强制下一轮重新读取
+            store.tasks = merged
+            print(
+                f"[daemon] CDP 同步：共 {len(merged)} 个任务（含全部会话）",
+                flush=True,
+            )
+
+    print(f"[daemon] 状态文件: {STATE_PATH}", flush=True)
+    print("[daemon] 运行中，Ctrl+C 退出。", flush=True)
+
+    frame_interval = 1.0 / FPS
+    last_log_n = None
+    last_sync = 0.0
+    last_states: dict[str, TaskState] = {}  # 任务状态快照，检测 working→queued
+
+    try:
+        while True:
+            frame_start = time.monotonic()
+
+            # 1. 轮询状态文件
+            changed = store.poll()
+            if changed:
+                _check_done_sound(store.tasks, last_states)  # 回答结束播放提示音
+                n = len(store.tasks)
+                if n != last_log_n:
+                    print(f"[daemon] 推送 {n} 个任务到真机", flush=True)
+                    last_log_n = n
+
+            # 1.5 定期同步 CDP 会话（显示全部会话，而非仅 hook 触发的活跃会话）
+            if frame_start - last_sync >= SESSION_SYNC_INTERVAL:
+                last_sync = frame_start
+                refresh_sessions()
+
+            # 2. 按帧率渲染（含动画）并推送
+            render_and_send(frame_start)
+
+            # 3. 轮询按键（仅设备已连接时）
+            if conn is not None:
+                ev = conn.poll_key()
+                if ev is not None:
+                    x, y, s = ev
+                    if s == 1:  # 只处理按下
+                        key = KeyEvent(x=x, y=y, state=s)
+                        cols = to_cols(store.tasks)
+                        task, action = apply_key_action(cols, key, mapper)
+                        # 记录原始坐标，便于排查"按键位置对不对"
+                        print(f"[daemon] 按键 (x={x}, y={y}) -> {action}", flush=True)
+                        if action == "new":
+                            # 空列新建：点击「新建任务」打开输入框
+                            ok, msg = handle_new()
+                            print(f"[daemon] [new] 列 {x} -> {msg}", flush=True)
+                            continue
+                        if task is None:
+                            continue
+                        if action == "select":
+                            # 切换会话：不改任务状态，不回写状态文件
+                            ok, msg = handle_select(task)
+                            print(
+                                f"[daemon] [select] 列 {x} ({task.label}) -> {msg}",
+                                flush=True,
+                            )
+                        elif action == "speak":
+                            # 朗读：speak() 已改为子进程异步，立即返回，无需后台线程
+                            ok, msg = handle_speak(task)
+                            print(
+                                f"[daemon] [speak] 列 {x} ({task.label}) -> {msg}",
+                                flush=True,
+                            )
+                        elif action == "cancel":
+                            # 取消：真正停止 WorkBuddy 任务（CDP 点停止按钮），
+                            # 同时回写 monome 状态（ERROR 快闪，apply_key_action 已置位）。
+                            ok, msg = handle_cancel(task)
+                            StateFile(STATE_PATH).write(store.tasks)
+                            store.last_hash = None
+                            render_and_send()
+                            print(
+                                f"[daemon] [cancel] 列 {x} ({task.label}) -> {msg}",
+                                flush=True,
+                            )
+                        elif action == "voice":
+                            # 语音输入：切到会话并点语音按钮（等价 Ctrl+D），不改任务状态
+                            ok, msg = handle_voice(task)
+                            print(
+                                f"[daemon] [voice] 列 {x} ({task.label}) -> {msg}",
+                                flush=True,
+                            )
+                        elif action == "send":
+                            # 发送消息：切到会话并点发送按钮（语音输入后直接发送）
+                            ok, msg = handle_send(task)
+                            print(
+                                f"[daemon] [send] 列 {x} ({task.label}) -> {msg}",
+                                flush=True,
+                            )
+                        else:
+                            # 状态类动作：回写状态文件并立即渲染推送
+                            StateFile(STATE_PATH).write(store.tasks)
+                            store.last_hash = None  # 强制下一轮生效
+                            render_and_send()
+                            print(
+                                f"[daemon] [{action}] 列 {x} ({task.label})",
+                                flush=True,
+                            )
+
+            # 4. 自适应 sleep：补足到目标帧间隔（避免固定 sleep 导致帧率漂移）
+            elapsed = time.monotonic() - frame_start
+            remaining = frame_interval - elapsed
+            if remaining > 0:
+                time.sleep(remaining)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                grid.render([])
+                conn.send_frame(grid.levels)
+            except Exception:  # noqa: BLE001 - 清屏失败不影响退出
+                pass
+            conn.close()
+        print("[daemon] 已退出，清屏。", flush=True)
+
+
+if __name__ == "__main__":
+    run()

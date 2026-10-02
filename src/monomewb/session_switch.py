@@ -1,0 +1,358 @@
+"""通过 Chrome DevTools Protocol (CDP) 切换 WorkBuddy 会话焦点（契约见 SPEC.md 第 11 章）。
+
+原理：
+- WorkBuddy 以 --remote-debugging-port=9222 启动时，渲染进程暴露 CDP。
+- 会话列表是 DOM 里的 .conversation-item 元素，每个带 data-conversation-id 属性
+  （值 = session_id，与 hook 里的 session_id 一致）。
+- 切换 = 找到对应 data-conversation-id 的元素，调用其 .cb-agent-card 的 click()。
+
+纯函数与 IO 分离：connect/eval 是 IO，switch_to / list_conversations 是可测逻辑。
+本模块只在 CDP 可用时被 daemon 调用；CDP 不可用时安全降级（不抛异常）。
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.request
+
+# 兼容可选依赖：websocket-client 未安装时，本模块所有 IO 函数抛 RuntimeError，
+# 但模块仍可 import（daemon 启动不因此失败）。
+try:
+    import websocket  # type: ignore
+    _WS_AVAILABLE = True
+except ImportError:  # pragma: no cover - 依赖缺失路径
+    websocket = None  # type: ignore
+    _WS_AVAILABLE = False
+
+
+CDP_HTTP = "http://127.0.0.1:9222"
+
+# 会话项选择器与属性名（实测于 WorkBuddy 5.6.2 / Electron 37）
+_ITEM_SEL = ".conversation-item"
+_ITEM_ID_ATTR = "data-conversation-id"
+_CARD_SEL = ".cb-agent-card"
+_SELECTED_CLS = "_selected_1ufy3_20"
+
+
+class CdpError(RuntimeError):
+    """CDP 交互失败（端口未开、连接拒绝、找不到元素等）。"""
+
+
+def _is_available() -> bool:
+    """判断 CDP 端口是否可达（快速探测 /json）。"""
+    if not _WS_AVAILABLE:
+        return False
+    try:
+        urllib.request.urlopen(CDP_HTTP + "/json", timeout=0.5)
+        return True
+    except Exception:  # noqa: BLE001 - 不可达即视为不可用
+        return False
+
+
+def _page_ws_url() -> str:
+    """获取主窗口（type=page）的 WebSocket 调试地址。"""
+    if not _WS_AVAILABLE:
+        raise CdpError("websocket-client 未安装")
+    try:
+        data = json.load(urllib.request.urlopen(CDP_HTTP + "/json", timeout=2))
+    except Exception as e:  # noqa: BLE001
+        raise CdpError(f"无法访问 CDP /json: {e}") from e
+    for t in data:
+        if t.get("type") == "page" and "webSocketDebuggerUrl" in t:
+            return t["webSocketDebuggerUrl"]
+    raise CdpError("未找到 type=page 的调试目标")
+
+
+def _eval(ws, expr: str, timeout: float = 3.0):
+    """通过已连接的 websocket 执行 JS，返回 result.value。"""
+    ws.send(json.dumps({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": {"expression": expr, "returnByValue": True, "awaitPromise": True},
+    }))
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            msg = json.loads(ws.recv())
+        except websocket.WebSocketTimeoutException:  # type: ignore
+            continue
+        except Exception:  # noqa: BLE001
+            break
+        if msg.get("id") == 1:
+            r = msg.get("result", {})
+            if "exceptionDetails" in r:
+                desc = r["exceptionDetails"].get("exception", {}).get("description")
+                raise CdpError(f"JS 异常: {desc}")
+            return r.get("result", {}).get("value")
+    raise CdpError("CDP 求值超时")
+
+
+def _connect():
+    """建立到主窗口渲染进程的 CDP 连接（调用方负责 close）。"""
+    url = _page_ws_url()
+    # suppress_origin：Chrome 会拒绝带 Origin 的非浏览器连接，去掉 Origin 头即可连上。
+    return websocket.create_connection(url, timeout=3, suppress_origin=True)
+
+
+# ---------- 可测的纯逻辑 ----------
+
+def extract_session_id(task_id: str) -> str | None:
+    """从 hook 任务 id（"hook:<session_id>"）提取 session_id；非 hook 任务返回 None。"""
+    if task_id.startswith("hook:"):
+        return task_id[len("hook:"):]
+    return None
+
+
+def build_click_js(session_id: str) -> str:
+    """生成按 data-conversation-id 定位并点击的 JS 代码（返回被点元素 id 或 null）。"""
+    # 用 attribute selector 精确匹配，避免引号注入
+    return (
+        "(() => {"
+        f"const el = document.querySelector('.conversation-item[data-conversation-id=\"{session_id}\"]');"
+        "if (!el) return null;"
+        "const card = el.querySelector('.cb-agent-card') || el;"
+        "card.click();"
+        f"return el.getAttribute('{_ITEM_ID_ATTR}');"
+        "})()"
+    )
+
+
+def build_list_js() -> str:
+    """生成枚举会话列表的 JS（返回 [{id, title, selected}]）。"""
+    return (
+        "(() => [...document.querySelectorAll('.conversation-item')].map(el => ({"
+        f"id: el.getAttribute('{_ITEM_ID_ATTR}'),"
+        "title: (el.innerText || '').replace(/\\s+/g,' ').trim().slice(0,60),"
+        "selected: !!el.querySelector('.' + '_selected_1ufy3_20')"
+        "})))()"
+    )
+
+
+def build_new_js() -> str:
+    """生成点击「新建任务」按钮的 JS（打开新建输入框并聚焦）。
+
+    按钮：<button class="conversation-list-tab-button ...">新建任务</button>
+    实测点击后打开一个 contenteditable 输入框（placeholder「今天帮你做些什么？…」）。
+    返回 'clicked' / 'not found'。
+    """
+    return (
+        "(() => {"
+        "const b = [...document.querySelectorAll('button')].find(el => (el.innerText||'').trim() === '新建任务');"
+        "if (!b) return 'not found';"
+        "b.click();"
+        "return 'clicked';"
+        "})()"
+    )
+
+
+def build_stop_js() -> str:
+    """生成点击「停止」按钮（中断当前会话正在执行的 agent）的 JS。
+
+    按钮：<button class="cr-send-button cr-send-button--sending" aria-label="停止">。
+    仅当 agent 正在执行（按钮处于 sending/停止态）时才存在；空闲时同一位置是「发送」按钮。
+    返回 'stopped'（已点击）/ 'not_sending'（无停止按钮，即未在执行）。
+    """
+    return (
+        "(() => {"
+        "let btn = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'')==='停止');"
+        "if (!btn) btn = document.querySelector('.cr-send-button--sending');"
+        "if (!btn) return 'not_sending';"
+        "btn.click();"
+        "return 'stopped';"
+        "})()"
+    )
+
+
+def build_send_js() -> str:
+    """生成点击「发送」按钮（发送当前输入框内容）的 JS。
+
+    发送按钮：空闲时 <button class="cr-send-button" aria-label="发送">。
+    agent 执行时它变成「停止」（cr-send-button--sending），此时无发送按钮。
+    返回 'sent'（已点击发送）/ 'no_send'（无发送按钮，agent 正在执行或输入框为空）。
+    """
+    return (
+        "(() => {"
+        "let btn = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'')==='发送');"
+        "if (!btn) btn = [...document.querySelectorAll('button')]"
+        ".find(b => { const c=(b.className||'').toString(); "
+        "  return c.includes('cr-send-button') && !c.includes('--sending') && !c.includes('--stop'); });"
+        "if (!btn) return 'no_send';"
+        "if (btn.disabled) return 'disabled';"
+        "btn.click();"
+        "return 'sent';"
+        "})()"
+    )
+
+
+def build_voice_js() -> str:
+    """生成「语音输入」toggle 的 JS：未激活→开启录音，已激活→确认转写。
+
+    - 未激活：点 <button class="cr-voice-trigger" aria-label="语音输入 (Ctrl+D)"> 开启。
+    - 已激活：点 <button class="cr-voice-pill__confirm" aria-label="完成"> 确认并开始转写
+      （即用户说的"对号"；语音激活后 cr-voice-trigger 消失，换成 voice-pill）。
+    返回 'started'（已开启）/ 'confirmed'（已确认转写）/ 'not_found'。
+    """
+    return (
+        "(() => {"
+        "let c = document.querySelector('.cr-voice-pill__confirm');"
+        "if (!c) c = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'')==='完成' && b.className.includes('voice-pill'));"
+        "if (c) { c.click(); return 'confirmed'; }"
+        "let t = document.querySelector('.cr-voice-trigger');"
+        "if (!t) t = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'').includes('语音输入'));"
+        "if (t) { t.click(); return 'started'; }"
+        "return 'not_found';"
+        "})()"
+    )
+
+
+def build_archive_js(session_id: str) -> str:
+    """生成归档指定会话的 JS（点该会话卡片上的 Archive 按钮，无需切换会话）。
+
+    归档按钮在列表的会话卡片上（hover 才显示，但 DOM 里存在，click() 有效）。
+    返回 'archived' / 'not_found' / 'no_btn' / 'disabled'（当前选中会话被 WorkBuddy 禁止归档）。
+    """
+    return (
+        "(() => {"
+        f"const el = document.querySelector('.conversation-item[data-conversation-id=\"{session_id}\"]');"
+        "if (!el) return 'not_found';"
+        "const btn = el.querySelector('button[aria-label=\"Archive\"], button[aria-label*=\"归档\"]');"
+        "if (!btn) return 'no_btn';"
+        "if (btn.disabled || /Disabled/i.test(btn.className)) return 'disabled';"
+        "btn.click();"
+        "return 'archived';"
+        "})()"
+    )
+
+
+# ---------- IO 封装（供 daemon 调用）----------
+
+def switch_to(session_id: str) -> bool:
+    """切换 WorkBuddy 焦点到指定会话，成功返回 True。
+
+    CDP 不可用或找不到会话时抛 CdpError（由调用方捕获降级）。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_click_js(session_id))
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return result == session_id
+
+
+def new_conversation() -> bool:
+    """点击「新建任务」按钮，打开新建会话输入框。成功返回 True。
+
+    CDP 不可用或找不到按钮时抛 CdpError（由调用方捕获降级）。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_new_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return result == "clicked"
+
+
+def stop_current() -> bool:
+    """点击当前焦点会话的「停止」按钮，中断正在执行的 agent。
+
+    成功点击返回 True；按钮不存在（agent 未在执行/处于发送态）返回 False。
+    CDP 不可用时抛 CdpError（由调用方捕获降级）。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_stop_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return result == "stopped"
+
+
+def send_message() -> str:
+    """点击当前焦点会话的「发送」按钮，发送输入框内容。
+
+    返回 'sent'（已点击发送）/ 'no_send'（无发送按钮，agent 执行中或输入框空）/ 'disabled'。
+    CDP 不可用时抛 CdpError。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_send_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(result)
+
+
+def voice_input() -> str:
+    """语音输入 toggle：未激活→开启录音，已激活→确认转写（CDP 点击，非模拟按键）。
+
+    返回 'started'（已开启）/ 'confirmed'（已确认转写）/ 'not_found'。
+    CDP 不可用时抛 CdpError。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_voice_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(result)
+
+
+def archive_task(session_id: str) -> str:
+    """归档指定会话（点该会话卡片上的 Archive 按钮，无需切换会话）。
+
+    返回 'archived' / 'not_found' / 'no_btn' / 'disabled'（当前选中会话不可归档）。
+    CDP 不可用时抛 CdpError。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_archive_js(session_id))
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(result)
+
+
+def list_conversations() -> list[dict]:
+    """枚举当前会话列表，返回 [{id, title, selected}]。"""
+    ws = _connect()
+    try:
+        return _eval(ws, build_list_js()) or []
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def is_available() -> bool:
+    """公开的可用性探测（daemon 启动时打印一次状态）。"""
+    return _is_available()
+
+
+if __name__ == "__main__":
+    # 冒烟测试：打印会话列表 + 当前选中
+    if not is_available():
+        print("CDP 不可用（WorkBuddy 未以 --remote-debugging-port 启动？）")
+    else:
+        convs = list_conversations()
+        for c in convs:
+            mark = "*" if c["selected"] else " "
+            print(f" {mark} {c['id']}  {c['title']}")

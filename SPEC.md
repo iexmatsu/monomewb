@@ -1,0 +1,620 @@
+# SPEC — monome grid × WorkBuddy 控制键盘
+
+> 本文档是本项目所有代码的契约依据。采用 spec-first + TDD 开发：
+> **先改 SPEC，再改测试，最后改实现。** 任何实现细节与本文档冲突时，以本文档为准，并同步修订本文档。
+
+## 0. 目标
+
+用 monome grid（16×8，每格 LED 支持 0–15 共 16 级亮度）作为 WorkBuddy 的多任务控制与可视化键盘：
+
+- **LED 网格** = 环境态仪表盘（ambient dashboard），一眼看出多个并行 agent 的进度与状态。
+- **按键** = 审批/调度台（后续迭代引入）。
+- 目标：让用户在关键决策点拍板，其余交给 AI，最大化利用 AI 处理日常并行工作。
+
+## 1. 硬件约定
+
+| 项 | 值 |
+|---|---|
+| 型号 | monome grid 128（16×8） |
+| 列数（x） | 16（0–15） |
+| 行数（y） | 8（0–7） |
+| 亮度范围 | 0–15 整数，0=灭，15=最亮 |
+| 通信 | serialosc（OSC over UDP） |
+
+- **坐标约定**：`x` 为水平（列，0–15），`y` 为垂直（行，0–7）。渲染输出统一为 `frame[y][x]` 的 8×16 亮度矩阵。
+- **方向约定（竖条布局，v0.15）**：第 0 行在最上方（靠近 device 顶部）。**每个任务占一整列（8 格高）**：`y=0` 为状态灯，`y=1~3` 为进度条（从上向下），`y=4~7` 为命令键；16 列对应 16 个任务槽位。
+
+## 2. 领域模型
+
+### 2.1 TaskState（任务状态机）
+
+一个 Task 在任意时刻处于以下**互斥状态之一**：
+
+| 状态 | 含义 | 说明 |
+|---|---|---|
+| `QUEUED` | 排队等待 | 已登记，尚未开始执行 |
+| `THINKING` | 思考中 | agent 在推理/规划 |
+| `WORKING` | 执行工具 | agent 在调用工具/读写文件/运行命令 |
+| `BLOCKED` | 等待人工 | 需要用户审批/输入，暂停 |
+| `DONE` | 完成 | 正常结束 |
+| `ERROR` | 出错 | 异常终止 |
+
+**状态迁移规则**（非法迁移必须抛异常 `InvalidTransitionError`）：
+
+```
+QUEUED    → THINKING / ERROR
+THINKING  → WORKING / BLOCKED / DONE / ERROR / QUEUED(重新入队)
+WORKING   → THINKING / BLOCKED / DONE / ERROR
+BLOCKED   → THINKING / WORKING / ERROR   （恢复后回到执行）
+DONE      → （终态，不可迁移）
+ERROR     → （终态，不可迁移）
+```
+
+- `DONE`、`ERROR` 为**终态**，不可再迁移。
+
+### 2.2 Task（任务）
+
+字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | str | 唯一标识 |
+| `label` | str | 展示名（≤ 8 字符推荐，仅用于模拟器/日志） |
+| `progress` | int | 0–3 整数，进度条完成的分格数（进度条 3 格，y=1~3） |
+| `state` | TaskState | 当前状态 |
+| `workspace` | str | 所属工作空间（非空字符串，仅作 label 前缀/排序语义） |
+
+- `progress` 取值 0–3；越界（<0 或 >3）必须抛 `ValueError`。
+- `progress == 3` 与 `state == DONE` 语义上应一致，但不强制自动联动（由上层保证）。
+- `workspace` 非空字符串；竖条布局下不再用于 grid 物理分区，仅保留语义（label 前缀、日志、来源隔离）。
+
+### 2.3 任务布局（竖条，第 8 步改造）
+
+- grid 的 16 列对应 16 个任务槽位：**每个任务占一整列（8 格高）**。
+- **最多 16 个任务**，超出部分不渲染（不抛错）。
+- 分配规则：按 `priority` 降序、再按注册顺序（稳定排序）依次填入列 0–15。
+- 不再按 workspace 做物理行分区（原「最多 2 workspace × 4 行」方案已废弃）。
+
+### 2.4 GridState（帧缓冲）
+
+- 保存一个 8×16 的亮度矩阵 `levels`，元素为 0–15 整数。
+- 提供 `render(tasks)`：把一批 Task 按 2.3 布局规则渲染进矩阵。
+- 每列对应一个 Task；未占用的列整列保持 0。
+
+## 3. 渲染规则（核心契约）
+
+### 3.1 亮度语义
+
+| 语义 | 亮度值 |
+|---|---|
+| 灭（无任务 / 未点亮的分格） | 0 |
+| 进度已完成的格 | `BASE_BRIGHT = 12` |
+| 任务状态灯 | 见 3.3 状态灯 |
+| 需要人工介入的醒目提醒 | `ALERT_BRIGHT = 15` |
+
+### 3.2 布局（竖条 v0.15）
+
+每列 8 格，自上而下：
+
+| 行 y | 内容 |
+|---|---|
+| `0` | **状态灯**（固定显示任务状态，用亮度+动画区分） |
+| `1~3` | 进度条（progress 格，纵向向下） |
+| `4` | 朗读键（底标 8） |
+| `5` | 暂停键（底标 4） |
+| `6` | 优先级键（底标 4） |
+| `7` | 取消键（底标 6） |
+
+进度条绘制：前 `progress` 行（y = 1 .. progress）点亮为 `BASE_BRIGHT`。
+
+### 3.3 状态灯（状态 → 亮度）
+
+`y=0` 的状态灯固定显示任务状态，用亮度区分：
+
+| 状态 | 状态灯亮度 | 备注 |
+|---|---|---|
+| `QUEUED` | 3 | 微弱（待命） |
+| `THINKING` | 6 | 中等（思考） |
+| `WORKING` | 12 | 亮（工作/回答） |
+| `BLOCKED` | 15 | 最亮（等待审批） |
+| `DONE` | 15 | 最亮（完成） |
+| `ERROR` | 8 | 中等（异常/停止） |
+
+> 亮度相近的状态（BLOCKED vs DONE、THINKING vs ERROR）靠动画（3.5）进一步区分：BLOCKED 闪烁、DONE 常亮；THINKING 呼吸、ERROR 快闪。
+
+### 3.4 渲染输出约束
+
+- 输出矩阵尺寸恒为 8×16，元素为 0–15 整数。
+- 纯函数：`render` 不修改传入的 Task 对象，无副作用。
+- 未占用的列（Task 不足 16 个时）整列保持 0。
+
+### 3.5 动画（时间驱动）
+
+动画是**时间驱动**的，只在 daemon 的运行循环中生效（`render` 仍是纯静态函数）。新增带时间参数的渲染入口 `render_frame(tasks, t_seconds)`。
+
+动画只调制**状态灯**（y=0）的亮度；进度条（BASE_BRIGHT）与命令键底标保持静态，保证信息稳定可读。
+
+| 状态 | 动画 | 亮度范围 | 周期/频率 |
+|---|---|---|---|
+| `QUEUED` | 静态 | 3（不变） | — |
+| `THINKING` | 呼吸（正弦缓动） | 3 ↔ 8 | 0.8s 一个完整周期 |
+| `WORKING` | 呼吸（正弦缓动，快） | 6 ↔ 12 | 0.35s 一个完整周期 |
+| `BLOCKED` | 方波闪烁 | 15 ↔ 0 | 1.0 Hz（0.5s 亮 / 0.5s 灭） |
+| `ERROR` | 方波快闪 | 8 ↔ 0 | 3.0 Hz（急促） |
+| `DONE` | 静态 | 15（不变） | — |
+
+约束：
+
+- 亮度始终取整到 0–15 闭区间（`round`）。
+- 呼吸用正弦：`bright = lo + (hi - lo) * (0.5 + 0.5 * sin(2πt / period))`。
+- 方波用 `sin` 符号：`bright = hi if sin(2π * freq * t) >= 0 else 0`。
+- daemon 以固定帧率（默认 `MONOMEWB_FPS=20`）持续渲染并推送，而非仅在状态变更时推送；状态无变更时仍以帧率刷新动画帧。
+- 暂停（`paused=True`）任务的状态灯走 `QUEUED` 的静态（弱提示"暂停中"）。
+
+## 4. serialosc 通信层（第 1 步新增）
+
+### 4.1 协议要点（依据 monome 官方 serialosc/osc 规范）
+
+- serialosc 服务监听 `localhost:12002`（UDP）。
+- **设备发现**：应用向 `12002` 发送 `/serialosc/list <host> <port>`，serialosc 回发 `/serialosc/device <id> <type> <port>`（`ssi`，即 id、type 为 string，port 为 int）。每个连接的设备分配一个独立 UDP 端口。
+- **写 LED（16 级亮度）**：`<prefix>/grid/led/level/map <x_off> <y_off> <l[64]>`，其中 `<l[64]>` 为 64 个 0–15 整数。128 网格（16×8）由两个 8×8 quad 组成：
+  - 左半（x = 0–7）对应 `x_off=0, y_off=0`
+  - 右半（x = 8–15）对应 `x_off=8, y_off=0`
+  - 每 quad 的 64 值按行主序（row-major，y 从 0 到 7，x 从 0 到 7）排列。
+- **按键事件**：设备 → 应用 `<prefix>/grid/key <x> <y> <s>`（`iii`，s=1 按下，0 释放）。
+- **默认前缀**：`/monome`。
+
+### 4.2 GridClient 抽象
+
+为保持可测试性，serialosc 通信封装在 `GridClient` 接口后：
+
+| 方法 | 说明 |
+|---|---|
+| `send_frame(levels: list[list[int]]) -> None` | 把 8×16 亮度矩阵写到设备 |
+| `start()` / `stop()` | 启动/停止（发现设备、监听按键） |
+| `on_key` 回调 | 收到按键事件时调用（第 2 步实现映射，本步仅记录） |
+
+**帧编码规则**（`send_frame` 内部）：
+- 输入必须是 8×16 的 0–15 整数矩阵，否则抛 `ValueError`。
+- 拆成左右两个 8×8 quad，各转成 64 长度的一维行主序数组。
+- 发两条 `/monome/grid/led/level/map` 消息：`(0, 0, left64)` 和 `(8, 0, right64)`。
+
+### 4.3 测试策略（不依赖真机）
+
+- `GridClient` 依赖注入一个 OSC 发送器抽象（`OscSender`），测试用 fake 记录消息。
+- `encode_frame()` 是纯函数，直接单元测试 quad 拆分与行主序编码。
+- 真实 UDP 收发仅在集成测试/手动验证阶段使用，不进单元测试。
+
+## 5. 按键交互层（第 2 步新增）
+
+### 5.1 按键事件
+
+设备 → 应用 `<prefix>/grid/key <x> <y> <s>`（`iii`）。`x∈[0,15]`、`y∈[0,7]`、`s∈{0,1}`（1=按下，0=释放）。
+
+**KeyEvent** 结构：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `x` | int | 列 0–15 |
+| `y` | int | 行 0–7 |
+| `state` | int | 1=按下，0=释放 |
+
+解析规则：非法坐标（越界）或非法 state 必须抛 `ValueError`。
+
+### 5.2 交互语义（竖条布局）
+
+本步实现**列级交互**，用最简语义验证"按键 → 动作 → 反馈"闭环：
+
+| 交互 | 触发 | 动作 |
+|---|---|---|
+| **审批/恢复** | 按下某一列的任意行（命令行除外） | 若该列任务处于 `BLOCKED`，则 `transition(THINKING)`（解除阻塞）；否则视为"选中"该列 |
+
+> 说明：按键按下（`state==1`）才触发动作；释放（`state==0`）忽略。坐标 `y` 在本步不使用（行只用于定位列号 `x`）。
+
+### 5.3 InteractionMapper 抽象（纯函数、可测）
+
+| 方法 | 说明 |
+|---|---|
+| `handle_key(cols, event) -> Action | None` | 把按键事件映射为动作 |
+
+**Action** 定义（dataclass）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `kind` | str | `"approve"` \| `"select"` |
+| `col` | int | 目标列（= event.x，若该列有任务） |
+
+规则：
+- `event.state == 0`（释放）→ 返回 `None`（无动作）。
+- `event.x >= len(cols)`（空列）→ 返回 `None`。
+- 该列任务为 `BLOCKED` → 返回 `Action("approve", col)`，并**由调用方**执行 `transition(THINKING)`。
+- 否则 → 返回 `Action("select", col)`（选中；由上层触发「切换会话」，见第 11 章）。
+
+> 边界：`handle_key` 是纯查询函数，**不修改** Task 状态；状态变更由上层执行（便于测试与审计）。输入 `cols` 是 `to_cols(tasks)` 的 16 列视图（空列为 None）。
+
+### 5.4 反馈
+
+按键触发动作后，调用 `GridState.render` 重新渲染并 `send_frame`，使解除阻塞的列从最亮（BLOCKED=15）回落到 THINKING 亮度，形成视觉反馈。
+
+### 5.5 复杂命令映射（竖条版）
+
+在列级交互基础上，用**行分区**直接触发命令（无选中态、无修饰键，交互简单可靠）：
+
+| 行 y | 命令 | 动作 |
+|---|---|---|
+| `7` | **取消 cancel** | 将任务迁移到终态 `ERROR`（视作取消） |
+| `6` | **提升优先级 priority** | 任务 `priority += 1` |
+| `5` | **暂停/恢复 pause/resume** | 切换任务 `paused` 布尔标记 |
+| `0–4` | 列级默认 | 任务为 `BLOCKED` → `approve`（`transition(THINKING)`）；否则 → `select` |
+
+规则：
+
+- 命令行（y=5/6/7）仅在**该列有任务**时生效；空列按键忽略。
+- `Action.kind` 扩展为 `"approve"` \| `"select"` \| `"cancel"` \| `"priority"` \| `"pause"`。
+- `handle_key` 仍是纯查询函数，**不修改** Task 状态；状态变更由上层执行。
+- 终态任务（`DONE`/`ERROR`）按下命令行：取消/优先级/暂停均**忽略**（返回 `None` 或 `select`）。
+- `BLOCKED` 任务按下 y=5/6/7 时，命令行优先于 approve（approve 仅在 y≤4 触发）。
+
+**Task 新增字段**：
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `priority` | int | `0` | 全局排序权重，越大排越前（越小列号） |
+| `paused` | bool | `False` | 是否暂停；暂停时渲染用低频呼吸提示（复用 QUEUED 呼吸参数） |
+
+**渲染影响**：
+
+- 排序：`assign_cols` 先按 `priority` 降序、再按注册顺序（稳定）排列全部任务（跨 workspace）。
+- 暂停：`paused=True` 的任务，其"当前格"亮度走 `QUEUED` 的呼吸参数（弱提示"暂停中"）。
+
+> 优先级与暂停是"第 6 步"扩展，MCP 侧暂不新增工具（后续按需）；本步仅在按键层实现命令触发与状态变更。
+
+**命令行视觉标记（竖条版）**：
+
+命令行（y=5/6/7）在裸 grid 上无物理标识，用户难以定位。渲染时对**有任务的列**，在命令行施加**常亮低亮度标记**（作为"按钮"提示）：
+
+| 行 | 标记亮度 | 含义 |
+|---|---|---|
+| `5` | `4` | 暂停/恢复 |
+| `6` | `4` | 提升优先级 |
+| `7` | `6` | 取消（稍亮，提示危险操作） |
+
+规则：
+
+- 命令行标记是"常亮底标"（不参与动画），仅在**该列有任务**时显示。
+- 进度条格（y < progress）若与命令行重叠（progress ≥ 5），进度条亮度优先（BASE_BRIGHT 覆盖底标）。
+- 当前格（y = progress）若落在命令行（progress ≥ 5），状态亮度覆盖底标。
+
+## 6. MCP Server 集成（第 3 步新增）
+
+### 6.1 目标
+
+把 monome 控制键盘封装为 WorkBuddy 可调用的 MCP Server（stdio 模式），让 agent 在执行任务时：
+- **主动登记/更新任务** → 驱动 LED 进度条。
+- **查询当前任务状态** → 了解 grid 上呈现的内容。
+
+按键审批仍走第 5 章的本地交互路径（人工按键 → 本地改状态），MCP 层负责"AI 侧的任务登记与进度上报"。
+
+### 6.2 TaskRegistry（纯逻辑，可测）
+
+MCP 工具函数共享一个 `TaskRegistry`，持有任务列表（带 workspace 维度）并负责渲染到 `GridState`：
+
+| 方法 | 说明 |
+|---|---|
+| `register(label, workspace, progress=0, state=QUEUED) -> Task` | 新增任务；全局超 16 个抛 `ValueError` |
+| `update_progress(id, progress, state=None) -> Task` | 更新进度；可同时改状态 |
+| `get(id) -> Task` | 按 id 查任务；不存在抛 `KeyError` |
+| `list_tasks() -> list[Task]` | 返回当前全部任务 |
+| `snapshot() -> list[list[int]]` | 渲染并返回 8×16 亮度矩阵（竖条布局） |
+
+约束：
+- `id` 由 registry 自动生成（递增，如 `t0`、`t1`…），`label` 与 `workspace` 均非空字符串。
+- `register` 后任务追加到列表**末尾**（渲染时按 priority 排序决定实际列）。
+- 布局规则见 2.3：全局最多 16 个任务，一列一个。
+- `update_progress` 的 progress 越界抛 `ValueError`（复用 Task 校验，范围 0–3）。
+- 状态变更必须走 `Task.transition`（遵守第 2 章状态机）。
+
+### 6.3 MCP 工具（暴露给 WorkBuddy）
+
+| 工具名 | 参数 | 返回 |
+|---|---|---|
+| `register_task` | `label: str`, `workspace: str` | 新任务 id + 列号 |
+| `update_task_progress` | `id: str`, `progress: int`, `state?: str` | 更新后任务快照 |
+| `list_tasks` | 无 | 任务列表 JSON（含 workspace） |
+| `approve_task` | `id: str` | 把 BLOCKED 任务 transition 到 THINKING |
+
+说明：
+- `state` 参数用字符串（`"queued"`/`"thinking"`/`"working"`/`"blocked"`/`"done"`/`"error"`），内部映射到 `TaskState`。
+- `workspace` 是必填非空字符串，标识任务所属工作空间（项目目录/会话名）。
+- 工具函数是**纯逻辑包装**（不直接碰硬件），渲染结果通过 `snapshot()` 返回；真机推送由上层运行循环负责。
+- 工具返回结构化文本/JSON，便于 agent 读取。
+
+### 6.4 技术选型
+
+- 使用官方 `mcp` Python SDK（`mcp.server.fastmcp.FastMCP`，1.x 稳定版）。
+- 传输：stdio。
+- WorkBuddy 配置：`~/.workbuddy/mcp.json`，`mcpServers` 下新增条目，`command` + `args` 指向 venv python 与 server 入口。
+
+### 6.5 MVP 边界
+
+- 本步交付：TaskRegistry + 工具函数（纯逻辑，全测试覆盖）+ 可启动的 MCP Server。
+- **不在本步**：MCP 工具调用后自动推送真机 LED（需常驻运行循环），留待第 7 章。
+
+## 7. 运行循环（第 4 步新增）
+
+### 7.1 目标与架构动机
+
+MCP Server 是 **stdio 短生命周期进程**（WorkBuddy 按需拉起/销毁），无法维持常驻 serialosc 连接。因此引入一个**独立的常驻守护进程**（daemon），负责"读状态 → 渲染 → 推真机 LED → 监听按键回写"的持续循环。
+
+```
+MCP 工具(短生命周期) ──写──> 共享状态文件 state.json ──轮询读──> daemon(长生命周期) ──OSC──> monome grid
+                                                                          ^
+                                                                          └────── /monome/grid/key (按键审批回写)
+```
+
+### 7.2 状态同步机制：共享状态文件
+
+- 文件路径：`~/.workbuddy/monomewb-state.json`（跨进程、跨 MCP 生命周期持久）。
+- MCP 工具每次变更后**原子写入**全量状态（写临时文件 + `os.replace`）。
+- **多工作空间合并**：每个 MCP server 进程只持有自己 workspace 的任务；写文件时采用**读-改-写**：先读现有文件，只替换自己 workspace 的任务，保留其他 workspace 的任务（避免两个工作空间互相覆盖）。
+- daemon 以 `POLL_INTERVAL`（默认 0.1s）轮询读取；读到变更（内容 hash 不同）才重渲染并推送。
+
+状态文件结构：
+
+```json
+{
+  "version": 1,
+  "tasks": [
+    {"id": "t0", "label": "VO整理", "progress": 3, "state": "done", "workspace": "vo库"}
+  ]
+}
+```
+
+### 7.3 daemon 职责与循环
+
+| 步骤 | 说明 |
+|---|---|
+| 1. 发现设备 | 复用 serialosc 握手（见第 4 章），绑定监听 socket 收按键 |
+| 2. 读状态文件 | 轮询读取，hash 变化才处理 |
+| 3. 渲染 + 推送 | `GridState.render` → `encode_frame` → `/monome/grid/led/level/map` |
+| 4. 监听按键 | poll `/monome/grid/key`，BLOCKED 行按键 → 本地改状态并**回写状态文件** |
+
+### 7.4 按键审批回写
+
+- daemon 收到按键（`/monome/grid/key`）后，用 `InteractionMapper.handle_key` 得到动作。
+- 动作 `approve`（该行 BLOCKED）→ 对该任务 `transition(THINKING)` → 原子回写状态文件 → 重渲染推送。
+- 动作 `select` → 不回写状态；若任务为 hook 来源（绑定真实会话），触发「切换会话」（见第 11 章）。
+
+### 7.5 关键约束
+
+- **单写者原则**：daemon 是状态文件的唯一"按键回写"来源；MCP 工具是唯一"任务登记/进度"来源。二者通过原子写避免竞态。
+- **无设备降级**：daemon 启动时若未发现设备，进入"仅轮询"模式（不崩溃），设备上线后下一轮自动重连。
+- **幂等渲染**：状态无变化时不重复发送 OSC（节省带宽、避免 LED 闪烁）。
+
+### 7.6 MVP 边界
+
+- 本步交付：共享状态文件 + daemon run loop（推送 + 按键回写）+ 端到端真机闭环。
+- **不在本步**：daemon 开机自启/系统服务化；动画（呼吸/闪烁）；多设备。
+
+## 8. 非目标（当前范围外）
+
+以下能力**明确不在当前迭代**，后续再做：
+
+- 暂停/新建/优先级等复杂命令映射 —— 后续迭代
+- 动画（呼吸、闪烁、进度爬行动画）
+- daemon 开机自启 / 系统服务化 —— 后续迭代
+- 多 grid 拼接 / arc 设备
+
+## 8. 目录结构约定
+
+```
+WorkbuddyKeyboard/
+  SPEC.md                 # 本文档
+  pyproject.toml
+  src/
+    monomewb/
+      __init__.py
+      model.py            # TaskState / Task / InvalidTransitionError
+      grid.py             # GridState / render
+      serial.py           # GridClient / OscSender / encode_frame
+      keys.py             # KeyEvent / Action / InteractionMapper
+      registry.py         # TaskRegistry
+      state.py            # 共享状态文件读写（原子写 + hash 变更检测）
+      mcp_server.py       # FastMCP server + 工具函数
+      daemon.py           # 常驻 run loop（读状态 → 推 LED → 按键回写）
+      simulator.py        # 终端 + HTML 模拟器（无硬件）
+      live.py             # 真机集成（发现 + 发帧 + 监听按键）
+  tests/
+    test_model.py
+    test_grid.py
+    test_serial.py
+    test_keys.py
+    test_registry.py
+    test_mcp_tools.py
+    test_state.py
+```
+
+## 10. Hook 集成（第 7 步新增）
+
+### 10.1 目标与动机
+
+方案 A（agent 手动调用 MCP 工具汇报状态）依赖模型自觉，不可靠且易遗漏。方案 B（WorkBuddy hook 驱动）是**声明式配置**，不依赖模型，只要 WorkBuddy 会话生命周期事件触发，就自动把状态写入 monomewb 状态文件，由 daemon 推送到真机。
+
+### 10.2 事件 → 状态映射
+
+WorkBuddy 桌面版实测会触发以下事件（payload 见实测记录），映射如下：
+
+| Hook 事件 | 触发时机 | 映射动作 |
+|---|---|---|
+| `SessionStart` | 会话开始（source=new/resume） | 登记会话任务，state=THINKING |
+| `UserPromptSubmit` | 用户提交消息 | 更新任务 label（取 prompt 前 N 字）；state=THINKING |
+| `PreToolUse` | 工具执行前 | 推进到 WORKING（有活动） |
+| `PostToolUse` | 工具执行后 | 保持 WORKING |
+| `Stop` | 主 agent 一轮响应结束 | 回到待命（THINKING），表示"等待下一步" |
+| `Notification`（idle_prompt 类） | 空闲提醒 | 忽略（噪音） |
+
+### 10.3 会话 → 任务 标识
+
+- **任务 id** = `hook:<session_id>`（前缀 `hook:` 与 MCP 注册的任务 `t0/t1/...` 区分来源）。
+- **workspace** = 会话所在项目目录名（取自 `cwd` 或 `transcript_path`，取目录最后一段，如 `WorkbuddyKeyboard`、`Monome_Grid`）。目录名 → workspace 显示名可配置（见 10.5）。
+- **label** = 目录名（默认）或用户 prompt 前若干字（`UserPromptSubmit` 时更新）。
+
+### 10.4 状态文件合并（来源隔离）
+
+hook 同步器只负责**自己来源（id 以 `hook:` 开头）的任务**。读-改-写时：保留其他来源（MCP 注册的 `t*` 任务）与 daemon 按键回写，只替换 `hook:` 前缀的任务集合。避免与 MCP 工具、daemon 相互覆盖。
+
+### 10.5 目录 → workspace 映射（可配置）
+
+映射表存放于 `~/.workbuddy/monomewb-hooks.json`（独立文件，换电脑随 `~/.workbuddy/` 一起迁移）：
+
+```json
+{
+  "workspace_map": {
+    "WorkbuddyKeyboard": "vo库",
+    "Monome_Grid": "武器库"
+  },
+  "label_max_chars": 8
+}
+```
+
+未命中映射的目录，直接用目录名作为 workspace。
+
+### 10.6 可移植性
+
+所有 hook 相关资产都位于 `~/.workbuddy/`（settings.json 的 hooks 键、monomewb-hooks.json 映射表、skill、mcp.json）或项目目录（hook 脚本、monomewb 包）。换电脑搬走 `~/.workbuddy/` + 项目目录即可恢复，无需重新配置。
+
+## 11. CDP 会话切换（第 8 步新增）
+
+### 11.1 目标
+
+monome 按键 `select` → 切换 WorkBuddy 主窗口焦点到该列对应的 agent 会话（等价于手动点击左侧会话列表项）。
+
+### 11.2 原理与前提
+
+- WorkBuddy 桌面版（Electron）以 `--remote-debugging-port=9222` 启动时，渲染进程暴露 Chrome DevTools Protocol（CDP）。
+- 会话列表在渲染进程 DOM 中为 `.conversation-item` 元素，每个带 `data-conversation-id` 属性，值 = `session_id`（与 hook 的 `session_id` 一致）。
+- 切换 = 定位 `data-conversation-id == session_id` 的元素，触发其 `.cb-agent-card` 的 `click()`。
+
+> 前提：WorkBuddy 需以 CDP 模式启动（`start_workbuddy_cdp.bat`）。非 CDP 模式下 `select` 安全降级（日志提示失败，不崩溃）。
+
+### 11.3 session_switch 模块
+
+| 函数 | 说明 |
+|---|---|
+| `extract_session_id(task_id) -> str \| None` | 从 `hook:<session_id>` 提取 session_id；非 hook 返回 None |
+| `switch_to(session_id) -> bool` | 连接 CDP 并点击对应会话项，成功返回 True；失败抛 `CdpError` |
+| `list_conversations() -> list[dict]` | 枚举会话列表（`{id, title, selected}`） |
+| `is_available() -> bool` | 探测 CDP 端口（`http://127.0.0.1:9222/json`）是否可达 |
+
+- WebSocket 握手需 `suppress_origin`（去掉 Origin 头），否则 Chrome 返回 403。
+- 依赖 `websocket-client`（可选依赖，缺失时模块仍可 import，IO 抛 `CdpError`）。
+
+### 11.4 与 daemon 的集成
+
+- `InteractionMapper.handle_key` 返回 `Action("select", col)`（BLOCKED 之外的任务）。
+- daemon 收到 `select`：调用 `handle_select(task)` → `extract_session_id` → 若 hook 来源则 `switch_to`。
+- `select` **不回写状态文件**（不改变任务状态），仅触发会话切换。
+- 终态任务（`DONE`/`ERROR`）按任意格子 → `select`（切回该会话查看结果）。
+
+### 11.5 全部会话显示（CDP 会话同步）
+
+monome 默认只显示「hook 触发的活跃会话」，但用户希望显示**全部会话**。daemon 定期通过 CDP 读会话列表并合并进状态文件：
+
+| 函数 | 说明 |
+|---|---|
+| `merge_sessions(existing, sessions) -> (list[Task], bool)` | 纯函数：把会话列表合并进任务列表，返回 (新列表, 是否变化) |
+| `sync_from_cdp(existing) -> (list[Task], bool)` | IO 封装：CDP 读会话 → merge_sessions；CDP 不可用返回 (existing, False) |
+
+合并规则：
+
+- 会话任务 id = `hook:<session_id>`（与 hook_sync 一致，避免重复登记）。
+- 已存在的会话任务：**保留** state/progress/priority/paused（不覆盖 hook 已推进的状态），仅当 label 为空时用 title 填充。
+- 新增会话：占位为 `THINKING`/progress=0（等待 hook 事件更新真实状态）。
+- 非 hook 任务（MCP `t*`）原样保留。
+- **空会话列表**（CDP 暂时不可用）：保留现有会话任务，不误删。
+
+daemon 集成：
+
+- 每 `MONOMEWB_SESSION_SYNC_INTERVAL`（默认 5s）执行一次同步。
+- 合并前**重读状态文件**（拿到 hook/MCP 最新写入），避免覆盖并发更新。
+- 写回走 `StateFile` 原子写；与 hook/MCP 的写竞争最坏丢一次增量，下次同步补回。
+
+## 12. 朗读回答（第 9 步新增）
+
+### 12.1 目标
+
+monome 某列的「朗读」键，朗读该任务对应会话的**最新完整回答文本**，用 Windows 本地 SAPI 语音（Microsoft Huihui Desktop），零网络、零 Edge、即时发声。
+
+### 12.2 文本提取（transcript）
+
+WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<session_id>.jsonl`，文件名即 `session_id`（与任务 id 的 `hook:` 后缀一致）。
+
+- 每条 `message` 行有 `role`（user/assistant）和 `content`（数组，文本块 `type` 为 `output_text` 或 `text`）。
+- **提取规则**：找到最后一条 `user` 消息，取它之后**最后一条** `assistant` 消息的文本块（只取单条，不拼接所有——否则会把工具调用间的中间进展说明/思考碎碎念都拼进来，朗读时是"乱码"）。
+- 无 `user` 消息时，退化为最后一条 `assistant` 消息的全部文本。
+- **朗读前清理 markdown**（`clean_for_speech`）：去掉加粗/斜体/代码块/行内代码/标题/列表/链接/表格等语法，压缩空白，避免 SAPI 念出 `**`、`` ` ``、`#` 等符号。
+
+| 函数 | 说明 |
+|---|---|
+| `extract_latest_answer(lines) -> str` | 纯函数：从 jsonl 行提取最新一条回答文本 |
+| `clean_for_speech(text) -> str` | 纯函数：清理 markdown 语法，适合语音朗读 |
+| `get_latest_answer(session_id) -> str` | IO 封装：按 session_id 定位文件并提取 |
+| `_find_transcript(session_id) -> str \| None` | 在 projects 目录浅层查找 `<session_id>.jsonl` |
+
+### 12.3 朗读键映射
+
+命令行新增一行：`y=4` 朗读（`ROW_SPEAK`），底标亮度 5。
+
+| 行 y | 命令 | 动作 |
+|---|---|---|
+| `4` | **朗读 speak** | toggle：朗读该列会话的最新回答 / 停止当前朗读 |
+| `5` | 暂停/恢复 | 切换 paused |
+| `6` | 提优先级 | priority += 1 |
+| `7` | 取消 | transition(ERROR) |
+
+- 朗读键对**所有任务**有效，含终态（`DONE`/`ERROR`，仍可朗读其最终回答）。
+- 朗读键是 **toggle**：无朗读时开始朗读，已在朗读时停止当前朗读。
+- `Action.kind` 扩展 `"speak"`；`handle_key` 仍是纯查询，不改状态。
+
+### 12.4 朗读实现（SAPI）
+
+| 函数 | 说明 |
+|---|---|
+| `speak(text, rate=10) -> bool` | 启动朗读（异步，立即返回），用 SAPI `Microsoft Huihui Desktop`；成功启动返回 True |
+| `stop() -> bool` | 停止当前朗读（kill 朗读子进程），返回是否有朗读被停止 |
+| `is_speaking() -> bool` | 是否有朗读正在进行 |
+| `get_latest_answer(session_id) -> str` | 从 transcript 提取最新回答文本 |
+
+- **朗读走独立子进程**：每次 `speak` 启动一个子进程（进程内同步 `SpVoice.Speak` 阻塞到读完），停止 = kill 该子进程。这样「停止朗读」100% 可靠，且避免 SAPI 跨线程 COM marshaling 问题（`Speak('', purge)` / `Pause()` 在异步模式下不可靠）。
+- 语速 `rate=10`（SAPI 范围 -10..10，上限），满足「速度最快」。
+- 依赖 `win32com` + `pythoncom`（pywin32）；缺失时 `speak` 返回 False（安全降级，daemon 不崩溃）。
+- 子进程内 `pythoncom.CoInitialize()` 后 `Dispatch("SAPI.SpVoice")`（避免「尚未调用 CoInitialize」）。
+
+### 12.5 daemon 集成
+
+- `apply_key_action` 识别 `speak` 动作 → 返回 `(task, "speak")`，不改任务状态。
+- `handle_speak(task)`（toggle）：`extract_session_id` 取 session_id → 若 `is_speaking()` 则 `stop()`（"已停止朗读"）；否则 `get_latest_answer` 取文本 → `speak`（"开始朗读 N 字"）。
+- 非 hook 任务（MCP `t*`）无 session_id → 返回（"非会话任务"）。
+- `speak` 是异步的（子进程），主循环直接调用，无需后台线程。
+
+## 9. 变更记录
+
+| 版本 | 日期 | 说明 |
+|---|---|---|
+| 0.1 | 2026-10-01 | 初版：领域模型 + 渲染规则，界定 MVP 范围 |
+| 0.2 | 2026-10-01 | 新增第 4 章 serialosc 通信层契约（设备发现、LED 帧编码、GridClient 抽象） |
+| 0.3 | 2026-10-01 | 新增第 5 章按键交互层契约（KeyEvent、InteractionMapper、审批/选中语义） |
+| 0.4 | 2026-10-01 | 新增第 6 章 MCP Server 集成契约（TaskRegistry、工具定义、技术选型） |
+| 0.5 | 2026-10-01 | 新增第 7 章运行循环契约（共享状态文件 + daemon + 按键审批回写） |
+| 0.6 | 2026-10-01 | 新增工作空间维度（2.3 分区规则、Task.workspace 字段、register_task 加 workspace 参数、多工作空间读改写合并） |
+| 0.7 | 2026-10-01 | 新增 3.5 动画契约（呼吸/闪烁，时间驱动 + render_frame）；新增 5.5 复杂命令映射（pause/resume/cancel/priority） |
+| 0.8 | 2026-10-01 | 新增第 10 章 Hook 集成：WorkBuddy 会话生命周期事件 → monomewb 状态自动同步（不依赖模型），含事件映射、来源隔离、目录→workspace 可配置映射、可移植性 |
+| 0.9 | 2026-10-01 | **布局行列转换（竖条布局）**：每任务从占一整行（16 格）改为占一整列（8 格高），16 列 = 16 个任务槽位；`progress` 上限 16→8（纵向）；命令键从列分区（x=13/14/15）改为行分区（y=5/6/7）；`assign_rows`→`assign_cols`；废弃 workspace 物理分区（改为全局 priority 排序）；registry 上限从「2 ws × 4」改为全局 16 |
+| 0.10 | 2026-10-01 | 新增第 11 章 CDP 会话切换：monome 按键 select → 通过 Chrome DevTools Protocol 切换 WorkBuddy 主窗口焦点到对应会话（`.conversation-item[data-conversation-id=session_id]` 的 click）；新增 `session_switch.py`；`select` 动作从「无状态」变为「切换会话」（仅 hook 来源任务） |
+| 0.11 | 2026-10-01 | 新增 11.5 全部会话显示：daemon 定期（默认 5s）通过 CDP 读会话列表并合并进状态文件，让 monome 显示「所有会话」而非仅「hook 触发的活跃会话」；新增 `session_sync.py`；合并保留现有会话状态、非 hook 任务，空会话列表不误删 |
+| 0.12 | 2026-10-01 | 新增第 12 章朗读回答：monome `y=4` 朗读键 → 从 transcript（`~/.workbuddy/projects/<dir>/<session_id>.jsonl`）提取最新回答 → 用 SAPI `Microsoft Huihui Desktop` 朗读（零网络/零 Edge）；新增 `tts.py`；`Action.kind` 扩展 `speak`；daemon 后台线程朗读避免阻塞渲染 |
+| 0.13 | 2026-10-02 | 朗读键改为 **toggle**：已在朗读时再按即停止。朗读改为**独立子进程**（speak 异步 + kill 停止），避免 SAPI 跨线程 COM 问题；`tts.py` 新增 `stop()`/`is_speaking()`；修复后台线程 `CoInitialize` 缺失；语速 `rate=10`；daemon 加 `_install_file_logging`（自己写日志，不依赖外部重定向） |
+| 0.14 | 2026-10-02 | 修复朗读乱码：提取规则从「拼接所有 assistant」改为「只取最后一条 assistant」；新增 `clean_for_speech` 朗读前清理 markdown 语法（加粗/代码/标题/列表/链接等），避免 SAPI 念出符号和中间碎碎念 |
+| 0.15 | 2026-10-02 | **状态灯布局**：`y=0` 固定为状态灯（重新设计 6 状态亮度+动画，清晰区分思考/回答/等待/完成/异常），`y=1~3` 进度条，`progress` 上限 8→3；修复 error 卡死 bug（终态任务在 SessionStart/UserPromptSubmit 时复活为 THINKING） |
+| 0.16 | 2026-10-02 | **4 点状态区 + 移除 approve**：`y=0~3` 改为 4 点协同动画状态区（`status_brightness(state, row, t)`，呼吸态 4 点相位偏移波浪，替代单点状态灯+废进度条）；移除 approve（BLOCKED 任务按列主体=select，不再本地解除阻塞） |
+| 0.17 | 2026-10-02 | **修复状态不更新 + 精简按钮 + perlin noise 动画 + 空列创建**：①修复 hook 配置缺 PreToolUse/PostToolUse（任务到不了 WORKING 的根因）；②列顺序改为按会话顺序（移除 priority 排序）；③移除 pause/priority 按钮（只留朗读/取消/select）；④空列按键 → 新建会话；⑤状态动画重设计（QUEUED=value noise 水波、THINKING=随机亮灭、WORKING=正弦跑马灯） |

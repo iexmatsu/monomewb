@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 运行产物
+daemon.log
+daemon.err
+*.log
+
+# 本地工作区（记忆、临时诊断脚本、图标预览等）
+.workbuddy/
+cdp_probe*.py
+
+# 临时备份（修复前的 .bak-YYYYMMDD 快照，不进版本库）
+*.bak-*
+
+# 测试
+.pytest_cache/
+.coverage
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -453,8 +453,11 @@ WorkbuddyKeyboard/
       state.py            # 共享状态文件读写（原子写 + hash 变更检测）
       mcp_server.py       # FastMCP server + 工具函数
       daemon.py           # 常驻 run loop（读状态 → 推 LED → 按键回写）
-      simulator.py        # 终端 + HTML 模拟器（无硬件）
-      live.py             # 真机集成（发现 + 发帧 + 监听按键）
+      interactive.py      # MonomeConnection（发现 + 发帧 + 监听按键）
+      session_switch.py   # CDP 会话切换/语音/发送/停止 + 熔断器
+      session_sync.py     # CDP 会话列表同步
+      tray.py             # Windows 系统托盘（启动/停止/重启 Daemon）
+      tts.py              # SAPI 离线中文朗读
   tests/
     test_model.py
     test_grid.py

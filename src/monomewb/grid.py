@@ -22,7 +22,7 @@ _STATUS_BRIGHT: dict[TaskState, int] = {
     TaskState.WORKING: 12,     # 亮（工作/回答）
     TaskState.BLOCKED: ALERT_BRIGHT,  # 最亮（等待审批）
     TaskState.DONE: ALERT_BRIGHT,     # 最亮（完成）
-    TaskState.ERROR: 8,        # 中等（异常）
+    TaskState.ERROR: 3,        # 与 QUEUED 一致（已停止 = 回到空闲水波，见 _ANIMATION 注释）
 }
 
 # 动画 kind：
@@ -42,7 +42,10 @@ _ANIMATION: dict[TaskState, tuple[str, int, int, float]] = {
     TaskState.WORKING: ("marquee", 6, 12, 0.6),         # 跑马灯（秩序感）
     TaskState.BLOCKED: ("blink", 0, ALERT_BRIGHT, 1.0), # 慢闪（等待审批）
     TaskState.DONE: ("static", ALERT_BRIGHT, ALERT_BRIGHT, 0.0),  # 全亮（完成）
-    TaskState.ERROR: ("blink", 0, 8, 3.0),              # 快闪（异常）
+    # ERROR 实际来源只有「用户主动按停止」（cancel → ERROR 终态），不是系统异常。
+    # 主动停止不需要告警（v1.2 去掉 3Hz 快闪）——v1.3 按用户要求直接回到空闲水波：
+    # 停止 = 回到待命，视觉与 QUEUED 完全一致；列仍在（可切会话/朗读/重新提问复活）。
+    TaskState.ERROR: ("noise", 1, 4, 1.1),              # 水波（已停止 = 空闲）
 }
 
 
@@ -76,7 +79,7 @@ def status_brightness(state: TaskState, row: int, col: int, t: float) -> int:
     - QUEUED   value noise 水波（缓慢随机，治愈）
     - THINKING 随机亮灭（电子管矩阵，快速）
     - WORKING  正弦跑马灯（4 点依次亮，秩序）
-    - BLOCKED/ERROR 方波闪烁；DONE 静态全亮。
+    - BLOCKED 方波慢闪（等待审批）；DONE 静态全亮；ERROR 水波（已停止，同 QUEUED）。
 
     纯函数（确定性，可测）。
     """
@@ -123,6 +126,13 @@ _CMD_MARKERS: dict[int, int] = {
     ROW_VOICE: 5,      # 语音输入
     ROW_CANCEL: 6,     # 停止
     ROW_SEND: 7,       # 发送（常用，稍亮）
+}
+# 空列（新建任务输入区）底标：只画语音/发送（新建区可用），不画朗读/停止
+# （任务尚未创建，这两个操作在新建区被禁用——按键直接忽略，LED 也不亮，避免误导）。
+# 亮度刻意压到 2~3，弱于任务列的命令底标（5~8），表达"次要/待创建"的语义。
+_NEW_COL_MARKERS: dict[int, int] = {
+    ROW_VOICE: 2,      # 语音输入（新建区可用）
+    ROW_SEND: 3,       # 发送（新建区可用）
 }
 
 
@@ -192,7 +202,10 @@ class GridState:
             for x in range(WIDTH):
                 self.levels[y][x] = 0
 
-        for task, col in assign_cols(tasks):
+        assigned = assign_cols(tasks)
+        occupied = {col for _, col in assigned}
+
+        for task, col in assigned:
             # 命令行常亮底标（y=4~7）
             for row, bright in _CMD_MARKERS.items():
                 self.levels[row][col] = bright
@@ -206,3 +219,10 @@ class GridState:
             else:
                 for row in range(STATUS_ROWS):
                     self.levels[row][col] = _STATUS_BRIGHT[task.state]
+
+        # 空列 = 新建任务输入区：只画语音/发送底标（低亮度），朗读/停止不亮（禁用）
+        for col in range(WIDTH):
+            if col in occupied:
+                continue
+            for row, bright in _NEW_COL_MARKERS.items():
+                self.levels[row][col] = bright

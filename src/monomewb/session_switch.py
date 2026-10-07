@@ -87,11 +87,44 @@ def _eval(ws, expr: str, timeout: float = 3.0):
     raise CdpError("CDP 求值超时")
 
 
+# ---------- CDP 熔断器 ----------
+# WorkBuddy 未以 --remote-debugging-port 启动时，urlopen/websocket 连接要
+# 等数秒超时；若每次调用都真等，daemon 渲染主循环会被冻结（LED 动画卡顿）。
+# 熔断器：一次连接失败后进入冷却期，期间所有调用立即抛 CdpError（不阻塞），
+# 冷却结束后允许下一次真实尝试（成功则关闭熔断，自动恢复）。
+_CB_COOLDOWN = 8.0  # 冷却秒数
+_cb_open_until = 0.0
+
+
+def _cb_check() -> None:
+    """熔断中立即失败（快速，不发起任何网络请求）。"""
+    if time.time() < _cb_open_until:
+        raise CdpError("CDP 熔断冷却中（WorkBuddy 未开调试端口？）")
+
+
+def _cb_record(ok: bool) -> None:
+    global _cb_open_until
+    _cb_open_until = 0.0 if ok else time.time() + _CB_COOLDOWN
+
+
 def _connect():
-    """建立到主窗口渲染进程的 CDP 连接（调用方负责 close）。"""
-    url = _page_ws_url()
-    # suppress_origin：Chrome 会拒绝带 Origin 的非浏览器连接，去掉 Origin 头即可连上。
-    return websocket.create_connection(url, timeout=3, suppress_origin=True)
+    """建立到主窗口渲染进程的 CDP 连接（调用方负责 close）。
+
+    带熔断：冷却期内立即抛 CdpError；连接失败触发熔断，成功则解除。
+    """
+    _cb_check()
+    try:
+        url = _page_ws_url()
+        # suppress_origin：Chrome 会拒绝带 Origin 的非浏览器连接，去掉 Origin 头即可连上。
+        ws = websocket.create_connection(url, timeout=3, suppress_origin=True)
+    except CdpError:
+        _cb_record(False)
+        raise
+    except Exception as e:  # noqa: BLE001 - 连接失败统一转 CdpError
+        _cb_record(False)
+        raise CdpError(f"CDP 连接失败: {e}") from e
+    _cb_record(True)
+    return ws
 
 
 # ---------- 可测的纯逻辑 ----------
@@ -132,15 +165,87 @@ def build_new_js() -> str:
     """生成点击「新建任务」按钮的 JS（打开新建输入框并聚焦）。
 
     按钮：<button class="conversation-list-tab-button ...">新建任务</button>
-    实测点击后打开一个 contenteditable 输入框（placeholder「今天帮你做些什么？…」）。
+    实测点击后打开一个 contenteditable 输入框（placeholder「今天帮你做些什么？…」），
+    但**不会自动聚焦**（activeElement 仍是 body）——焦点不在输入框时 Ctrl+D 等
+    快捷键不生效，因此点击后等待渲染再显式 focus。
     返回 'clicked' / 'not found'。
     """
     return (
-        "(() => {"
+        "(async () => {"
+        "const sleep = ms => new Promise(r => setTimeout(r, ms));"
         "const b = [...document.querySelectorAll('button')].find(el => (el.innerText||'').trim() === '新建任务');"
         "if (!b) return 'not found';"
         "b.click();"
+        "await sleep(200);"  # 等 WorkBuddy 渲染新建输入区
+        "const ed = document.querySelector('[contenteditable=\"true\"]');"
+        "if (ed) ed.focus();"
         "return 'clicked';"
+        "})()"
+    )
+
+
+# 新建任务页签激活标记：「新建任务」是页签按钮，激活时 class 含 active，
+# 且侧栏无选中会话。这是区分「新建输入区」与「已有会话视图」的可靠特征
+# （两者的输入框/语音/发送按钮 class 完全相同，无法用按钮选择器区分）。
+_NEW_TAB_ACTIVE_JS = (
+    "const nb = [...document.querySelectorAll('button')]"
+    ".find(el => (el.innerText||'').trim() === '新建任务');"
+    "if (!nb) return 'no_new_btn';"
+    "if (!(nb.className||'').includes('active')) { nb.click(); await sleep(300); }"
+    "const ed = document.querySelector('[contenteditable=\"true\"]');"
+    "if (ed) ed.focus();"
+)
+
+
+def build_voice_new_js() -> str:
+    """生成「新建任务输入区」语音输入 toggle 的 JS。
+
+    与 build_voice_js 的差别：不依赖「当前焦点是某会话」，而是先确保
+    新建页签处于激活态（未激活则点击「新建任务」切换过去并聚焦输入框）。
+    录音中（voice-pill 出现）直接确认转写，**不切换视图**（否则打断录音）。
+
+    返回 'started' / 'confirmed' / 'not_found' / 'no_new_btn'。
+    """
+    return (
+        "(async () => {"
+        "const sleep = ms => new Promise(r => setTimeout(r, ms));"
+        # 1. 录音中 → 确认转写
+        "let c = document.querySelector('.cr-voice-pill__confirm');"
+        "if (!c) c = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'')==='完成' && (b.className||'').includes('voice-pill'));"
+        "if (c) { c.click(); return 'confirmed'; }"
+        # 2. 确保新建页签激活并聚焦输入框
+        + _NEW_TAB_ACTIVE_JS +
+        # 3. 点语音按钮开启录音
+        "let t = document.querySelector('.cr-voice-trigger');"
+        "if (!t) t = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'').includes('语音输入'));"
+        "if (t) { t.click(); return 'started'; }"
+        "return 'not_found';"
+        "})()"
+    )
+
+
+def build_send_new_js() -> str:
+    """生成「新建任务输入区」发送消息的 JS。
+
+    先确保新建页签激活（未激活则点击「新建任务」切回，输入草稿保留——
+    新建区是页签，切换不清空），再点「发送」按钮。
+    返回 'sent' / 'disabled'（输入框为空）/ 'no_send' / 'no_new_btn'。
+    """
+    return (
+        "(async () => {"
+        "const sleep = ms => new Promise(r => setTimeout(r, ms));"
+        + _NEW_TAB_ACTIVE_JS +
+        "let btn = [...document.querySelectorAll('button')]"
+        ".find(b => (b.getAttribute('aria-label')||'')==='发送');"
+        "if (!btn) btn = [...document.querySelectorAll('button')]"
+        ".find(b => { const c=(b.className||'').toString(); "
+        "  return c.includes('cr-send-button') && !c.includes('--sending') && !c.includes('--stop'); });"
+        "if (!btn) return 'no_send';"
+        "if (btn.disabled) return 'disabled';"
+        "btn.click();"
+        "return 'sent';"
         "})()"
     )
 
@@ -305,6 +410,41 @@ def voice_input() -> str:
     ws = _connect()
     try:
         result = _eval(ws, build_voice_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(result)
+
+
+def voice_input_new() -> str:
+    """新建任务输入区的语音输入 toggle：未激活→开启录音，已激活→确认转写。
+
+    不依赖会话焦点，先确保新建页签激活并聚焦输入框。
+    返回 'started' / 'confirmed' / 'not_found' / 'no_new_btn'。
+    CDP 不可用时抛 CdpError。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_voice_new_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(result)
+
+
+def send_message_new() -> str:
+    """发送新建任务输入区的内容（先确保新建页签激活，草稿保留）。
+
+    返回 'sent' / 'disabled'（输入框为空）/ 'no_send' / 'no_new_btn'。
+    CDP 不可用时抛 CdpError。
+    """
+    ws = _connect()
+    try:
+        result = _eval(ws, build_send_new_js())
     finally:
         try:
             ws.close()

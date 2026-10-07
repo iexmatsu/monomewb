@@ -10,7 +10,7 @@ THINKING_BRIGHT = 6
 WORKING_BRIGHT = 12
 BLOCKED_BRIGHT = 15
 DONE_BRIGHT = 15
-ERROR_BRIGHT = 8
+ERROR_BRIGHT = 3  # 已停止：与 QUEUED 一致（v1.3 起回到空闲水波）
 
 
 def test_frame_dimensions_are_8x16():
@@ -24,10 +24,20 @@ def test_frame_initially_all_zero():
     assert all(v == 0 for row in grid.levels for v in row)
 
 
+def _assert_new_col_markers(grid, cols):
+    """断言指定空列只有语音/发送底标（新建区可用），其余行全 0（朗读/停止禁用）。"""
+    for x in cols:
+        assert grid.levels[5][x] == 2   # voice（新建区可用）
+        assert grid.levels[7][x] == 3   # send（新建区可用）
+        for y in (0, 1, 2, 3, 4, 6):
+            assert grid.levels[y][x] == 0
+
+
 def test_empty_tasks_renders_all_zero():
+    # 无任务时所有列都是「新建区」：只有语音/发送底标，其余行全 0
     grid = GridState()
     grid.render([])
-    assert all(v == 0 for row in grid.levels for v in row)
+    _assert_new_col_markers(grid, range(16))
 
 
 def test_done_task_fills_status_rows():
@@ -43,9 +53,8 @@ def test_done_task_fills_status_rows():
     assert grid.levels[5][0] == 5    # voice
     assert grid.levels[6][0] == 6    # cancel
     assert grid.levels[7][0] == 7    # send
-    # 其余列保持 0
-    for y in range(8):
-        assert all(grid.levels[y][x] == 0 for x in range(1, 16))
+    # 其余列为空列：只有语音/发送底标
+    _assert_new_col_markers(grid, range(1, 16))
 
 
 def test_status_rows_brightness_per_state():
@@ -88,9 +97,8 @@ def test_multiple_tasks_map_to_cols_in_order():
     assert [grid.levels[row][1] for row in range(4)] == [QUEUED_BRIGHT] * 4
     # 第 2 列 WORKING：4 点全 12
     assert [grid.levels[row][2] for row in range(4)] == [WORKING_BRIGHT] * 4
-    # 第 3+ 列为空
-    for y in range(8):
-        assert all(grid.levels[y][x] == 0 for x in range(3, 16))
+    # 第 3+ 列为空列：只有语音/发送底标
+    _assert_new_col_markers(grid, range(3, 16))
 
 
 def test_sixteen_tasks_fill_all_columns():
@@ -153,7 +161,8 @@ def test_render_is_repeatable_clears_previous():
     grid.render([Task(id="1", label="a", progress=3, state=TaskState.DONE)])
     assert grid.levels[0][0] == DONE_BRIGHT
     grid.render([])
-    assert all(v == 0 for row in grid.levels for v in row)
+    # 原 DONE 状态区被清空；全空后每列只剩新建区底标
+    _assert_new_col_markers(grid, range(16))
 
 
 def test_command_row_markers_present_on_task_col():
@@ -166,9 +175,10 @@ def test_command_row_markers_present_on_task_col():
 
 
 def test_command_row_markers_absent_on_empty_col():
+    # 空列（新建区）：只亮语音/发送底标（低亮度），朗读/停止不亮（禁用）
     grid = GridState()
     grid.render([Task(id="1", label="a", progress=1, state=TaskState.WORKING)])
-    assert all(grid.levels[y][1] == 0 for y in range(8))
+    _assert_new_col_markers(grid, [1])
 
 
 # ---------- 空闲宽限期（Stop 迟到覆盖 THINKING 的竞态修复） ----------

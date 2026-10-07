@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import os
+import queue
 import sys
+import threading
 import time
 
 from .model import Task, TaskState
@@ -28,6 +30,7 @@ from .interactive import MonomeConnection
 from .session_switch import (
     switch_to, new_conversation, extract_session_id, CdpError,
     stop_current, voice_input, send_message,
+    voice_input_new, send_message_new,
 )
 from .session_sync import sync_from_cdp
 from .tts import speak, stop, is_speaking, get_latest_answer
@@ -111,7 +114,13 @@ def apply_key_action(
     if action.kind == "new":
         return None, "new"
     task = cols[action.col]
-    assert task is not None
+    if task is None:
+        # 空列的语音/发送：作用于「新建任务输入区」（无任务对象）
+        if action.kind == "voice":
+            return None, "voice_new"
+        if action.kind == "send":
+            return None, "send_new"
+        return None, ""
     if action.kind == "cancel":
         task.transition(TaskState.ERROR)
         return task, "cancel"
@@ -251,6 +260,47 @@ def handle_send(task: Task) -> tuple[bool, str]:
     return False, f"发送失败({result})"
 
 
+def handle_voice_new() -> tuple[bool, str]:
+    """处理空列 voice 动作：在「新建任务输入区」开启/确认语音输入。
+
+    与 handle_voice 的差别：无需切换到某会话——先确保新建页签激活
+    （未激活则点击「新建任务」并聚焦输入框），再点语音按钮。
+    返回 (是否成功, 说明)。CDP 不可用时安全降级。
+    """
+    try:
+        result = voice_input_new()
+    except CdpError as e:
+        return False, f"语音输入失败: {e}"
+    if result == "started":
+        return True, "已开启语音（再按一次确认转写）"
+    if result == "confirmed":
+        return True, "已确认，开始转写"
+    if result == "no_new_btn":
+        return False, "未找到新建任务按钮"
+    return False, "未找到语音按钮"
+
+
+def handle_send_new() -> tuple[bool, str]:
+    """处理空列 send 动作：发送「新建任务输入区」的内容（创建新任务）。
+
+    先确保新建页签激活（切回时草稿保留），再点发送按钮。
+    返回 (是否成功, 说明)。CDP 不可用/输入框为空时安全降级。
+    """
+    try:
+        result = send_message_new()
+    except CdpError as e:
+        return False, f"发送失败: {e}"
+    if result == "sent":
+        return True, "已发送"
+    if result == "no_send":
+        return False, "无发送按钮"
+    if result == "disabled":
+        return False, "发送按钮不可用（输入框为空）"
+    if result == "no_new_btn":
+        return False, "未找到新建任务按钮"
+    return False, f"发送失败({result})"
+
+
 def play_done_sound() -> None:
     """任务完成（working→queued，即回答结束）时播放提示音。
 
@@ -286,6 +336,29 @@ def run() -> None:
     grid = GridState()
     mapper = InteractionMapper()
     conn: MonomeConnection | None = None
+
+    # CDP 后台 worker：所有 CDP 操作（会话同步、切会话/语音/发送/停止/新建）
+    # 都在这个独立线程里串行执行。CDP 不可用或缓慢时（urlopen 要等数秒超时），
+    # 若直接在主循环调用会冻结渲染，LED 动画（水波）肉眼可见地卡顿。
+    # 单 worker 保证按键动作按提交顺序执行（如先语音后发送）。
+    cdp_q: queue.Queue = queue.Queue()
+
+    def _cdp_worker() -> None:
+        while True:
+            job = cdp_q.get()
+            if job is None:
+                return
+            label, fn = job
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001 - worker 异常不应杀死线程
+                print(f"[daemon] [{label}] 执行异常: {e}", flush=True)
+
+    threading.Thread(target=_cdp_worker, daemon=True, name="cdp-worker").start()
+
+    def submit_cdp(label: str, fn) -> None:
+        """把 CDP 操作提交给后台 worker（主循环零阻塞）。"""
+        cdp_q.put((label, fn))
 
     # 尝试连接设备；失败则降级为仅轮询（不崩溃）
     try:
@@ -357,10 +430,13 @@ def run() -> None:
                     print(f"[daemon] 推送 {n} 个任务到真机", flush=True)
                     last_log_n = n
 
-            # 1.5 定期同步 CDP 会话（显示全部会话，而非仅 hook 触发的活跃会话）
+            # 1.5 定期同步 CDP 会话（显示全部会话，而非仅 hook 触发的活跃会话）。
+            # 提交到后台 worker：CDP 不可用时同步会等超时，直接调用会冻结渲染。
+            # 队列有积压时跳过本轮（同步是周期性的，没必要堆积）。
             if frame_start - last_sync >= SESSION_SYNC_INTERVAL:
                 last_sync = frame_start
-                refresh_sessions()
+                if cdp_q.qsize() < 2:
+                    submit_cdp("session-sync", refresh_sessions)
 
             # 2. 按帧率渲染（含动画）并推送
             render_and_send(frame_start)
@@ -377,21 +453,39 @@ def run() -> None:
                         # 记录原始坐标，便于排查"按键位置对不对"
                         print(f"[daemon] 按键 (x={x}, y={y}) -> {action}", flush=True)
                         if action == "new":
-                            # 空列新建：点击「新建任务」打开输入框
-                            ok, msg = handle_new()
-                            print(f"[daemon] [new] 列 {x} -> {msg}", flush=True)
+                            # 空列新建：点击「新建任务」打开输入框（CDP → 后台 worker）
+                            def job(x=x):
+                                ok, msg = handle_new()
+                                print(f"[daemon] [new] 列 {x} -> {msg}", flush=True)
+                            submit_cdp("new", job)
+                            continue
+                        if action == "voice_new":
+                            # 空列语音：作用于新建任务输入区（开启/确认转写）
+                            def job(x=x):
+                                ok, msg = handle_voice_new()
+                                print(f"[daemon] [voice_new] 列 {x} -> {msg}", flush=True)
+                            submit_cdp("voice_new", job)
+                            continue
+                        if action == "send_new":
+                            # 空列发送：发送新建任务输入区内容（创建新任务）
+                            def job(x=x):
+                                ok, msg = handle_send_new()
+                                print(f"[daemon] [send_new] 列 {x} -> {msg}", flush=True)
+                            submit_cdp("send_new", job)
                             continue
                         if task is None:
                             continue
                         if action == "select":
-                            # 切换会话：不改任务状态，不回写状态文件
-                            ok, msg = handle_select(task)
-                            print(
-                                f"[daemon] [select] 列 {x} ({task.label}) -> {msg}",
-                                flush=True,
-                            )
+                            # 切换会话：不改任务状态，不回写状态文件（CDP → 后台 worker）
+                            def job(task=task, x=x):
+                                ok, msg = handle_select(task)
+                                print(
+                                    f"[daemon] [select] 列 {x} ({task.label}) -> {msg}",
+                                    flush=True,
+                                )
+                            submit_cdp("select", job)
                         elif action == "speak":
-                            # 朗读：speak() 已改为子进程异步，立即返回，无需后台线程
+                            # 朗读：speak() 是子进程异步，立即返回，不阻塞主循环
                             ok, msg = handle_speak(task)
                             print(
                                 f"[daemon] [speak] 列 {x} ({task.label}) -> {msg}",
@@ -400,28 +494,38 @@ def run() -> None:
                         elif action == "cancel":
                             # 取消：真正停止 WorkBuddy 任务（CDP 点停止按钮），
                             # 同时回写 monome 状态（ERROR 快闪，apply_key_action 已置位）。
-                            ok, msg = handle_cancel(task)
+                            # CDP + 回写都在 worker；主循环经 poll 感知文件变化后自然重渲染。
+                            def job(task=task, x=x):
+                                ok, msg = handle_cancel(task)
+                                StateFile(STATE_PATH).write(store.tasks)
+                                store.last_hash = None
+                                print(
+                                    f"[daemon] [cancel] 列 {x} ({task.label}) -> {msg}",
+                                    flush=True,
+                                )
+                            submit_cdp("cancel", job)
+                            # 本地立即渲染 ERROR 反馈（不等 worker 的 CDP 往返）
                             StateFile(STATE_PATH).write(store.tasks)
                             store.last_hash = None
                             render_and_send()
-                            print(
-                                f"[daemon] [cancel] 列 {x} ({task.label}) -> {msg}",
-                                flush=True,
-                            )
                         elif action == "voice":
-                            # 语音输入：切到会话并点语音按钮（等价 Ctrl+D），不改任务状态
-                            ok, msg = handle_voice(task)
-                            print(
-                                f"[daemon] [voice] 列 {x} ({task.label}) -> {msg}",
-                                flush=True,
-                            )
+                            # 语音输入：切到会话并点语音按钮（CDP → 后台 worker）
+                            def job(task=task, x=x):
+                                ok, msg = handle_voice(task)
+                                print(
+                                    f"[daemon] [voice] 列 {x} ({task.label}) -> {msg}",
+                                    flush=True,
+                                )
+                            submit_cdp("voice", job)
                         elif action == "send":
-                            # 发送消息：切到会话并点发送按钮（语音输入后直接发送）
-                            ok, msg = handle_send(task)
-                            print(
-                                f"[daemon] [send] 列 {x} ({task.label}) -> {msg}",
-                                flush=True,
-                            )
+                            # 发送消息：切到会话并点发送按钮（CDP → 后台 worker）
+                            def job(task=task, x=x):
+                                ok, msg = handle_send(task)
+                                print(
+                                    f"[daemon] [send] 列 {x} ({task.label}) -> {msg}",
+                                    flush=True,
+                                )
+                            submit_cdp("send", job)
                         else:
                             # 状态类动作：回写状态文件并立即渲染推送
                             StateFile(STATE_PATH).write(store.tasks)

@@ -57,6 +57,39 @@ def test_apply_key_empty_col_returns_new():
     assert action == "new"
 
 
+def test_apply_key_empty_col_voice_returns_voice_new():
+    # 空列语音键（y=5）→ voice_new（作用于新建任务输入区，无任务对象）
+    tasks = [_blocked_task()]
+    cols = to_cols(tasks)
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=5, y=5, state=1)
+    task, action = apply_key_action(cols, ev, mapper)
+    assert task is None
+    assert action == "voice_new"
+
+
+def test_apply_key_empty_col_send_returns_send_new():
+    # 空列发送键（y=7）→ send_new（发送新建区内容，无任务对象）
+    tasks = [_blocked_task()]
+    cols = to_cols(tasks)
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=5, y=7, state=1)
+    task, action = apply_key_action(cols, ev, mapper)
+    assert task is None
+    assert action == "send_new"
+
+
+def test_apply_key_empty_col_speak_cancel_ignored():
+    # 空列朗读（y=4）/停止（y=6）：新建区禁用，忽略按键
+    tasks = [_blocked_task()]
+    cols = to_cols(tasks)
+    mapper = InteractionMapper()
+    for y in (4, 6):
+        task, action = apply_key_action(cols, KeyEvent(x=5, y=y, state=1), mapper)
+        assert task is None
+        assert action == ""
+
+
 # ---------- 命令行（SPEC 5.5 竖条版） ----------
 
 def test_cancel_command_moves_to_error():

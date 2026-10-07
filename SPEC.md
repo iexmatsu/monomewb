@@ -118,9 +118,9 @@ ERROR     → （终态，不可迁移）
 | `WORKING` | 12 | 亮（工作/回答） |
 | `BLOCKED` | 15 | 最亮（等待审批） |
 | `DONE` | 15 | 最亮（完成） |
-| `ERROR` | 8 | 中等（异常/停止） |
+| `ERROR` | 3 | 与 QUEUED 一致（已停止 = 回到空闲水波） |
 
-> 亮度相近的状态（BLOCKED vs DONE、THINKING vs ERROR）靠动画（3.5）进一步区分：BLOCKED 闪烁、DONE 常亮；THINKING 呼吸、ERROR 快闪。
+> 亮度相近的状态（BLOCKED vs DONE、THINKING vs ERROR）靠动画（3.5）进一步区分：BLOCKED 闪烁、DONE 常亮；THINKING 随机亮灭、ERROR 水波（v1.3 起与 QUEUED 一致——停止即回到空闲）。
 
 ### 3.4 渲染输出约束
 
@@ -140,7 +140,7 @@ ERROR     → （终态，不可迁移）
 | `THINKING` | 呼吸（正弦缓动） | 3 ↔ 8 | 0.8s 一个完整周期 |
 | `WORKING` | 呼吸（正弦缓动，快） | 6 ↔ 12 | 0.35s 一个完整周期 |
 | `BLOCKED` | 方波闪烁 | 15 ↔ 0 | 1.0 Hz（0.5s 亮 / 0.5s 灭） |
-| `ERROR` | 方波快闪 | 8 ↔ 0 | 3.0 Hz（急促） |
+| `ERROR` | value noise 水波 | 1 ~ 4 | 1.1 周期/秒（v1.3：停止 = 回到空闲，与 QUEUED 完全一致） |
 | `DONE` | 静态 | 15（不变） | — |
 
 约束：
@@ -254,6 +254,26 @@ ERROR     → （终态，不可迁移）
 - `handle_key` 仍是纯查询函数，**不修改** Task 状态；状态变更由上层执行。
 - 终态任务（`DONE`/`ERROR`）按下命令行：取消/优先级/暂停均**忽略**（返回 `None` 或 `select`）。
 - `BLOCKED` 任务按下 y=5/6/7 时，命令行优先于 approve（approve 仅在 y≤4 触发）。
+
+### 5.6 空列 = 新建任务输入区（v1.0）
+
+空列不只是「新建」按钮，而是映射到 WorkBuddy 的**新建任务输入区**（与已有任务项一致的操作能力）：
+
+| 行 y | 空列动作 | 说明 |
+|---|---|---|
+| `5` | **语音 voice** | 确保新建页签激活（未激活则点「新建任务」并聚焦输入框）→ 点语音按钮；录音中再按 = 确认转写 |
+| `7` | **发送 send** | 确保新建页签激活（页签切换不清空草稿）→ 点「发送」创建新任务 |
+| `4` | ~~朗读~~ | **禁用**（任务未创建，无回答可朗读）→ 返回 `None` 忽略按键 |
+| `6` | ~~停止~~ | **禁用**（任务未创建，无 agent 可停止）→ 返回 `None` 忽略按键 |
+| `0–3` | **新建 new** | 点「新建任务」打开输入框并**聚焦**（焦点不在输入框时 Ctrl+D 快捷键不生效） |
+
+**新建页签激活检测**：「新建任务」是页签按钮（`conversation-list-tab-button`），激活时 class 含 `active` 且侧栏无选中会话。新建区与已有会话的输入框/语音/发送按钮 class 完全相同（`cr-input-container` / `cr-voice-trigger` / `cr-send-button`），无法用按钮选择器区分视图，必须用页签 `active` 态判断。
+
+**daemon 动作路由**：`apply_key_action` 对空列 voice/send 返回 `(None, "voice_new")` / `(None, "send_new")`；`handle_voice_new` / `handle_send_new` 不切换会话（无 session_id），直接操作新建区。
+
+**LED 底标**：空列只画语音（y=5，亮度 2）/发送（y=7，亮度 3）底标，亮度弱于任务列（5~8）；朗读/停止不亮（禁用）。无任务时整板 16 列均为新建区底标。
+
+> 已知时序：语音按钮点击后 voice-pill 确认键约 1.2s 才出现（录音初始化），期间再按等于重启录音，与任务列语音键行为一致。
 
 **Task 新增字段**：
 
@@ -395,6 +415,17 @@ MCP 工具(短生命周期) ──写──> 共享状态文件 state.json ─�
 
 - 本步交付：共享状态文件 + daemon run loop（推送 + 按键回写）+ 端到端真机闭环。
 - **不在本步**：daemon 开机自启/系统服务化；动画（呼吸/闪烁）；多设备。
+
+### 7.7 CDP 后台 worker 与熔断器（v1.1）
+
+**问题**：所有 CDP 操作（会话同步、切会话/语音/发送/停止/新建）若直接在渲染主循环里同步调用，当 WorkBuddy 未开调试端口（或 CDP 缓慢）时，每次 `urlopen` 要等数秒超时——主循环被冻结，LED 动画（水波）肉眼可见地周期性卡顿，按键动作也卡住。
+
+**契约**：
+
+- **CDP worker 线程**：daemon 启动一个 `cdp-worker` 后台线程，所有 CDP 操作经 `submit_cdp(label, fn)` 入队串行执行（保证按键动作顺序，如先语音后发送）。渲染主循环只保留：状态轮询、渲染推送、按键读取、朗读（子进程异步，无 CDP）。
+- **会话同步入队**：`refresh_sessions` 每 5s 提交一次；队列积压（≥2）时跳过本轮，不堆积。
+- **cancel 即时反馈**：ERROR 状态由主循环立即回写并渲染（不等 worker 的 CDP 往返）；worker 完成停止后再回写一次。
+- **熔断器**（`session_switch._connect`）：一次连接失败后进入 8s 冷却，期间所有 CDP 调用**立即**抛 `CdpError`（0ms，不发起网络请求）；冷却结束允许下一次真实尝试，成功则自动关闭熔断。CDP 长时间不可用时，每个周期最多只有一次真实超时，且发生在 worker 线程，渲染永不冻结。
 
 ## 8. 非目标（当前范围外）
 
@@ -618,3 +649,7 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 0.15 | 2026-10-02 | **状态灯布局**：`y=0` 固定为状态灯（重新设计 6 状态亮度+动画，清晰区分思考/回答/等待/完成/异常），`y=1~3` 进度条，`progress` 上限 8→3；修复 error 卡死 bug（终态任务在 SessionStart/UserPromptSubmit 时复活为 THINKING） |
 | 0.16 | 2026-10-02 | **4 点状态区 + 移除 approve**：`y=0~3` 改为 4 点协同动画状态区（`status_brightness(state, row, t)`，呼吸态 4 点相位偏移波浪，替代单点状态灯+废进度条）；移除 approve（BLOCKED 任务按列主体=select，不再本地解除阻塞） |
 | 0.17 | 2026-10-02 | **修复状态不更新 + 精简按钮 + perlin noise 动画 + 空列创建**：①修复 hook 配置缺 PreToolUse/PostToolUse（任务到不了 WORKING 的根因）；②列顺序改为按会话顺序（移除 priority 排序）；③移除 pause/priority 按钮（只留朗读/取消/select）；④空列按键 → 新建会话；⑤状态动画重设计（QUEUED=value noise 水波、THINKING=随机亮灭、WORKING=正弦跑马灯） |
+| 1.0 | 2026-10-03 | **空列 = 新建任务输入区**（5.6）：空列 y=5 语音 / y=7 发送直接作用于新建区（先确保新建页签 `active` 并聚焦输入框），y=4 朗读 / y=6 停止禁用（返回 `None`）；`build_new_js` 点击后显式 focus 输入框（修复 Ctrl+D 不生效）；空列 LED 只画语音/发送低亮度底标；daemon 新增 `voice_new`/`send_new` 路由（`handle_voice_new`/`handle_send_new`） |
+| 1.1 | 2026-10-03 | **修复 CDP 不可用导致的水波卡顿/按键卡死**（7.7）：所有 CDP 操作移入 daemon `cdp-worker` 后台线程（渲染主循环零阻塞，动画不再卡顿）；`session_switch._connect` 加 8s 熔断器（连接失败后冷却期内立即失败，不再每次等数秒超时）；cancel 保持主循环即时 ERROR 反馈 |
+| 1.2 | 2026-10-07 | **ERROR 动画从 3Hz 快闪改为静态微光(2)**：ERROR 实际来源只有用户主动按停止（cancel），主动行为不需要急促告警；列仍在（可切会话/朗读），视觉退场；`_STATUS_BRIGHT[ERROR]` 8→2 |
+| 1.3 | 2026-10-07 | **ERROR 渲染直接回到空闲水波**（取代 v1.2 的静态微光）：停止 = 回到待命，`_ANIMATION[ERROR]` 改为与 QUEUED 相同的 `("noise",1,4,1.1)`，`_STATUS_BRIGHT[ERROR]` 2→3；列仍在（可切会话/朗读/重新提问复活），无告警动画 |

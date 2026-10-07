@@ -6,6 +6,7 @@
 
 竖条布局：x（列）选择任务，命令键在底部固定行：
   y=4 朗读、y=5 语音输入、y=6 停止、y=7 发送；y=0~3 状态区，其余行 select（切会话）。
+空列（新建任务输入区）：y=5 语音、y=7 发送可用；y=4 朗读 / y=6 停止禁用；其余行新建。
 """
 from __future__ import annotations
 
@@ -69,7 +70,8 @@ class InteractionMapper:
     """按键 → 动作映射。纯查询，不修改 Task 状态。
 
     handle_key 接收 `cols`：长度 16 的列表，cols[i] 是第 i 列的任务（或 None 表示空列）。
-    行分区命令：y=7 取消、y=4 朗读；其余行 select（切会话）；空列返回 new（新建会话）。
+    行分区命令：y=7 发送、y=6 停止、y=5 语音、y=4 朗读；其余行 select（切会话）。
+    空列 = 新建任务输入区：y=5 语音 / y=7 发送作用于新建区；y=4 / y=6 禁用；其余行 new。
     """
 
     def handle_key(
@@ -83,7 +85,15 @@ class InteractionMapper:
             return None
         task = cols[event.x]
         if task is None:
-            # 空列按键 → 新建会话
+            # 空列 = 新建任务输入区（SPEC 5.6）：命令键映射到新建区的对应能力
+            if event.y == ROW_VOICE:
+                return Action(kind="voice", col=event.x)  # 语音输入（新建区）
+            if event.y == ROW_SEND:
+                return Action(kind="send", col=event.x)   # 发送新建区消息
+            if event.y in (ROW_SPEAK, ROW_CANCEL):
+                # 任务尚未创建，无回答可朗读、无 agent 可停止 → 禁用（忽略按键）
+                return None
+            # 其余行 → 打开/聚焦新建输入框
             return Action(kind="new", col=event.x)
         # 停止键（y=6）：终态任务忽略（已完成，无 agent 可停止）
         if not TaskState.is_terminal(task.state):

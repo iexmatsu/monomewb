@@ -99,12 +99,25 @@ def test_marquee_moves_across_rows():
 
 
 def test_blink_only_two_levels():
-    # BLOCKED 闪 0~15，ERROR 闪 0~8；4 点同步（row 不影响）
-    for state, hi in [(TaskState.BLOCKED, ALERT_BRIGHT), (TaskState.ERROR, 8)]:
+    # BLOCKED 闪 0~15；4 点同步（row 不影响）
+    for state, hi in [(TaskState.BLOCKED, ALERT_BRIGHT)]:
         for row in range(4):
             for t in [i * 0.05 for i in range(60)]:
                 b = status_brightness(state, row, 0, t)
                 assert b in (0, hi), f"{state} row={row} at t={t}: {b} not in {{0,{hi}}}"
+
+
+def test_error_renders_as_idle_wave():
+    # ERROR（用户主动停止）不再是 3Hz 快闪：回到空闲水波，与 QUEUED 完全一致（v1.3）
+    for row in range(4):
+        for t in [0.0, 0.13, 0.37, 0.9, 1.1, 2.7]:
+            assert status_brightness(TaskState.ERROR, row, 0, t) == \
+                   status_brightness(TaskState.QUEUED, row, 0, t)
+    # 且确实是流动的水波（非常量、亮度在 1~4 区间）
+    vals = {status_brightness(TaskState.ERROR, row, 0, t)
+            for row in range(4) for t in [i * 0.1 for i in range(20)]}
+    assert len(vals) > 1, "ERROR 水波应随时间流动（非常量）"
+    assert all(1 <= v <= 4 for v in vals), f"ERROR 水波亮度应在 1~4，实际 {vals}"
 
 
 def test_blink_toggles_over_time():
@@ -149,4 +162,9 @@ def test_render_frame_clears_previous_frame():
     grid = GridState()
     grid.render_frame([Task(id="1", label="a", progress=1, state=TaskState.THINKING)], 0.0)
     grid.render_frame([], 1.0)
-    assert all(v == 0 for row in grid.levels for v in row)
+    # 上一帧的任务渲染被清空；全空后每列只剩新建区底标（语音/发送）
+    for x in range(16):
+        assert grid.levels[5][x] == 2
+        assert grid.levels[7][x] == 3
+        for y in (0, 1, 2, 3, 4, 6):
+            assert grid.levels[y][x] == 0

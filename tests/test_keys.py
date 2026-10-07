@@ -150,9 +150,49 @@ def test_speak_row_works_for_terminal_task():
 
 
 def test_speak_row_returns_new_on_empty_col():
-    # 空列按朗读键（y=4）也返回 new（新建会话）
+    # 空列按朗读键（y=4）：任务尚未创建，无回答可朗读 → 禁用（忽略按键）
     mapper = InteractionMapper()
     ev = KeyEvent(x=5, y=4, state=1)  # 第 5 列空
     action = mapper.handle_key(_cols(_tasks()), ev)
+    assert action is None
+
+
+# ---------- 空列 = 新建任务输入区（SPEC 5.6） ----------
+
+def test_empty_col_voice_row_returns_voice():
+    # 空列按语音键（y=5）→ voice（作用于新建任务输入区）
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=5, y=5, state=1)  # 第 5 列空
+    action = mapper.handle_key(_cols(_tasks()), ev)
+    assert action is not None
+    assert action.kind == "voice"
+    assert action.col == 5
+
+
+def test_empty_col_send_row_returns_send():
+    # 空列按发送键（y=7）→ send（发送新建区消息，创建新任务）
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=5, y=7, state=1)
+    action = mapper.handle_key(_cols(_tasks()), ev)
+    assert action is not None
+    assert action.kind == "send"
+    assert action.col == 5
+
+
+def test_empty_col_cancel_row_disabled():
+    # 空列按停止键（y=6）：任务尚未创建，无 agent 可停止 → 禁用（忽略按键）
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=5, y=6, state=1)
+    action = mapper.handle_key(_cols(_tasks()), ev)
+    assert action is None
+
+
+@pytest.mark.parametrize("y", [0, 1, 2, 3])
+def test_empty_col_status_rows_return_new(y):
+    # 空列状态区（y=0~3）→ new（打开/聚焦新建输入框）
+    mapper = InteractionMapper()
+    ev = KeyEvent(x=5, y=y, state=1)
+    action = mapper.handle_key(_cols(_tasks()), ev)
     assert action is not None
     assert action.kind == "new"
+    assert action.col == 5

@@ -7,7 +7,7 @@ REM ============================================================
 
 setlocal
 
-set "WB_EXE=C:\Users\houch\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
+set "WB_EXE=%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe"
 
 if not exist "%WB_EXE%" (
     echo [ERROR] WorkBuddy.exe not found: %WB_EXE%

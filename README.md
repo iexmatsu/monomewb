@@ -20,20 +20,22 @@
 
 ## 快速开始
 
-### 1. 安装
+### 1. 安装（uv）
+
+包管理用 [uv](https://docs.astral.sh/uv/)（先装好 uv，Windows：`winget install astral-sh.uv`）。
 
 ```bash
-# 创建虚拟环境（推荐用 Python 3.11+）
-python -m venv .venv
-.venv\Scripts\activate
+git clone https://github.com/iexmatsu/monomewb.git
+cd monomewb
 
-# 可编辑安装
-pip install -e .
+# 创建项目内 .venv 并按 uv.lock 安装全部依赖（含 dev/pytest）
+uv sync --extra dev
 
-# 开发（跑测试）
-pip install -e ".[dev]"
-pytest -q
+# 跑测试
+uv run pytest -q
 ```
+
+所有启动脚本（`start_tray.bat` 等）都引用项目内 `.venv`（`%~dp0` 相对定位），仓库 clone 到任意路径都能直接用。
 
 依赖（Windows 上会自动装 CDP 与朗读相关组件）：
 
@@ -68,19 +70,13 @@ pytest -q
 
 ### 4. 接入 WorkBuddy（hook）
 
-要让 grid 反映 agent 状态，需要在 `~/.workbuddy/settings.json` 注册 hook（**缺 PreToolUse/PostToolUse 会导致任务永远到不了 WORKING**）：
+要让 grid 反映 agent 状态，需要注册 WorkBuddy hook。**每台机器跑一次**（Git Bash）：
 
-```json
-{
-  "hooks": {
-    "SessionStart":      [{ "hooks": [{ "type": "command", "command": "bash $HOME/.workbuddy/hooks/monomewb-hook.sh" }] }],
-    "UserPromptSubmit":  [{ "hooks": [{ "type": "command", "command": "bash $HOME/.workbuddy/hooks/monomewb-hook.sh" }] }],
-    "PreToolUse":        [{ "hooks": [{ "type": "command", "command": "bash $HOME/.workbuddy/hooks/monomewb-hook.sh" }] }],
-    "PostToolUse":       [{ "hooks": [{ "type": "command", "command": "bash $HOME/.workbuddy/hooks/monomewb-hook.sh" }] }],
-    "Stop":              [{ "hooks": [{ "type": "command", "command": "bash $HOME/.workbuddy/hooks/monomewb-hook.sh" }] }]
-  }
-}
+```bash
+bash install_hooks.sh
 ```
+
+它会生成 `~/.workbuddy/hooks/monomewb-hook.sh`（指向本项目 `.venv`），并检查 `~/.workbuddy/settings.json` / `mcp.json`，缺失时打印需要手动补充的配置片段（**缺 PreToolUse/PostToolUse 会导致任务永远到不了 WORKING**）。
 
 改完**重启 WorkBuddy** 生效。
 
@@ -112,7 +108,7 @@ pytest -q
 | `WORKING` | 跑马灯（6~12） | 执行工具 / 输出回答 |
 | `BLOCKED` | 慢闪（0~15，1Hz） | 等待审批 |
 | `DONE` | 全亮（15） | 完成 |
-| `ERROR` | 快闪（0~8，3Hz） | 异常 / 被停止 |
+| `ERROR` | 水波（同 QUEUED） | 被停止（主动停止 = 回到待命，无告警光效） |
 
 ---
 
@@ -203,15 +199,24 @@ src/monomewb/
 | `install_tray_autostart.bat` / `uninstall_tray_autostart.bat` | 开机自启托盘 安装 / 卸载 |
 | `start_workbuddy_cdp.bat` / `start_workbuddy_normal.bat` | 以 CDP 模式 / 普通模式启动 WorkBuddy |
 | `start_daemon.bat` / `start_daemon_hidden.bat` / `stop_daemon.bat` | 旧的手动启停（托盘已取代，保留备用） |
+| `install_hooks.sh` | 换机安装：生成 hook 脚本（指向本项目 .venv）并检查 WorkBuddy 配置 |
 
-> Windows `.bat` 脚本必须纯 ASCII（中文会被 GBK 解码乱码）。
+> 所有 `.bat` 用 `%~dp0` 相对定位项目内 `.venv`，无硬编码路径；Windows `.bat` 脚本必须纯 ASCII（中文会被 GBK 解码乱码）。
+
+### 换机迁移清单
+
+1. 装 [uv](https://docs.astral.sh/uv/) 和 Git，clone 仓库；
+2. `uv sync --extra dev`（建项目 `.venv`，依赖按 `uv.lock` 锁定）；
+3. `bash install_hooks.sh`（生成 hook + 按提示补 `settings.json` / `mcp.json`）；
+4. 双击 `start_tray.bat` 启动；需要按键操作时 WorkBuddy 用 `start_workbuddy_cdp.bat` 启动；
+5. （可选）双击 `install_tray_autostart.bat` 注册开机自启。
 
 ---
 
 ## 测试
 
 ```bash
-pytest -q
+uv run pytest -q
 ```
 
-218 个用例覆盖：状态机迁移、多轮/竞态回归、渲染帧、按键映射、状态文件持久化与自愈。
+242 个用例覆盖：状态机迁移、多轮/竞态回归、渲染帧、按键映射、状态文件持久化与自愈、CDP 熔断器、空列新建区语音/发送。

@@ -3,10 +3,12 @@ REM monomewb tray launcher: a Windows system-tray app that manages the daemon.
 REM Replaces manual start_daemon.bat / start_daemon_hidden.bat / stop_daemon.bat.
 REM Runs with pythonw.exe (no console window) and goes straight to the tray.
 
-set "VENV_PYW=C:\Users\houch\.workbuddy\binaries\python\envs\monomewb\Scripts\pythonw.exe"
+REM Portable: venv lives in the project (.venv, created by "uv sync --extra dev").
+set "VENV_PYW=%~dp0.venv\Scripts\pythonw.exe"
 
 if not exist "%VENV_PYW%" (
     echo [ERROR] pythonw.exe not found: %VENV_PYW%
+    echo Run first:  uv sync --extra dev
     pause
     exit /b 1
 )

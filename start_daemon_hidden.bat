@@ -1,11 +1,13 @@
 @echo off
 REM monomewb daemon launcher (background, silent, logs to daemon.log)
 
-set "VENV_PY=C:\Users\houch\.workbuddy\binaries\python\envs\monomewb\Scripts\python.exe"
-set "LOG=C:\Users\houch\WorkBuddy\WorkbuddyKeyboard\daemon.log"
+REM Portable: venv and log live in the project dir (uv sync creates .venv).
+set "VENV_PY=%~dp0.venv\Scripts\python.exe"
+set "LOG=%~dp0daemon.log"
 
 if not exist "%VENV_PY%" (
     echo [ERROR] venv python not found: %VENV_PY%
+    echo Run first:  uv sync --extra dev
     pause
     exit /b 1
 )

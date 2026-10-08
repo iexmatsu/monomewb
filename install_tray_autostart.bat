@@ -3,11 +3,13 @@ REM Install the monomewb TRAY app as a Windows logon autostart task.
 REM The tray app runs silently (pythonw.exe, no console) on user logon,
 REM sits in the system tray, and auto-starts the daemon (icon turns green).
 
-set "VENV_PYW=C:\Users\houch\.workbuddy\binaries\python\envs\monomewb\Scripts\pythonw.exe"
+REM Portable: venv lives in the project (.venv, created by "uv sync --extra dev").
+set "VENV_PYW=%~dp0.venv\Scripts\pythonw.exe"
 set "TASK_NAME=monomewb-tray"
 
 if not exist "%VENV_PYW%" (
     echo [ERROR] pythonw.exe not found: %VENV_PYW%
+    echo Run first:  uv sync --extra dev
     pause
     exit /b 1
 )

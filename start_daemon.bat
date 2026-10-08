@@ -1,11 +1,12 @@
 @echo off
 REM monomewb daemon launcher (foreground, Ctrl+C to exit and clear grid)
 
-set "VENV_PY=C:\Users\houch\.workbuddy\binaries\python\envs\monomewb\Scripts\python.exe"
+REM Portable: venv lives in the project (.venv, created by "uv sync --extra dev").
+set "VENV_PY=%~dp0.venv\Scripts\python.exe"
 
 if not exist "%VENV_PY%" (
     echo [ERROR] venv python not found: %VENV_PY%
-    echo Make sure the venv exists per project docs.
+    echo Run first:  uv sync --extra dev
     pause
     exit /b 1
 )

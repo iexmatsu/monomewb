@@ -1,0 +1,6 @@
+# Line endings: bash breaks on CRLF, cmd prefers CRLF.
+*.sh   text eol=lf
+*.bat  text eol=crlf
+*.py   text eol=lf
+*.md   text eol=lf
+*.lock text eol=lf

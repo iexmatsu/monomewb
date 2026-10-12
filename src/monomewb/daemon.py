@@ -459,7 +459,7 @@ def run() -> None:
                 col_states = [
                     c.state if c is not None else None for c in to_cols(view)
                 ]
-                arc.send_ring(0, render_cruise_ring(col_states, cruise.focus))
+                arc.send_ring(0, render_cruise_ring(col_states, cruise.focus, rt))
                 arc.send_ring(
                     1, render_scroll_ring(scroller.fraction, scroller.span, rt)
                 )

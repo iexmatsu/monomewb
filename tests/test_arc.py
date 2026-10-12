@@ -3,69 +3,69 @@ from __future__ import annotations
 
 from monomewb.arc import (
     COLS, RING_LEDS, SEG_LEDS, FOCUS_BRIGHT,
-    SEG_ACTIVE_BRIGHT, SEG_IDLE_BRIGHT, SEG_EMPTY_BRIGHT,
-    CruiseController, render_cruise_ring, segment_level,
+    CruiseController, render_cruise_ring,
     ScrollController, ApprovalController,
     render_scroll_ring, render_approval_ring, render_subagent_ring,
 )
+from monomewb.grid import status_brightness
 from monomewb.model import TaskState
 
 
 def test_render_cruise_ring_shape_and_bounds():
     states = [TaskState.WORKING] + [None] * 15
-    ring = render_cruise_ring(states, focus=0)
+    ring = render_cruise_ring(states, focus=0, t=1.0)
     assert len(ring) == RING_LEDS
     assert all(0 <= v <= 15 for v in ring)
 
 
-def test_render_cruise_ring_static_levels():
-    """v2.4：活跃段整段常亮、有任务段低亮、空段灭。"""
-    states = [TaskState.WORKING, TaskState.DONE, None] + [None] * 13
-    ring = render_cruise_ring(states, focus=15)
-    assert ring[0:SEG_LEDS] == [SEG_ACTIVE_BRIGHT] * SEG_LEDS
-    assert ring[SEG_LEDS:2 * SEG_LEDS] == [SEG_IDLE_BRIGHT] * SEG_LEDS
-    assert ring[2 * SEG_LEDS:3 * SEG_LEDS] == [SEG_EMPTY_BRIGHT] * SEG_LEDS
+def test_render_cruise_ring_mirrors_grid_status_dots():
+    """v2.5：段 seg 的第 k 颗 LED 与 grid 状态区 (row=k, col=seg) 逐点一致。"""
+    states = [
+        TaskState.QUEUED, TaskState.THINKING, TaskState.WORKING,
+        TaskState.BLOCKED, TaskState.DONE, TaskState.ERROR,
+    ] + [None] * 10
+    t = 0.37  # 任选一个非整数时刻，覆盖动画相位
+    ring = render_cruise_ring(states, focus=15, t=t)
+    for seg, state in enumerate(states):
+        if state is None:
+            continue
+        for k in range(SEG_LEDS):
+            assert ring[seg * SEG_LEDS + k] == status_brightness(state, k, seg, t)
 
 
-def test_render_cruise_ring_all_active_lit_together():
-    """v2.4：所有活跃段同时点亮且亮度一致（不再轮流闪烁）。"""
-    active = [TaskState.THINKING, TaskState.WORKING, TaskState.BLOCKED]
-    states = active + [None] * 13
-    ring = render_cruise_ring(states, focus=15)
-    for i in range(3):
-        seg = ring[i * SEG_LEDS:(i + 1) * SEG_LEDS]
-        assert seg == [SEG_ACTIVE_BRIGHT] * SEG_LEDS
+def test_render_cruise_ring_animation_varies_over_time():
+    """与 grid 一致 = 真动画：同一状态不同时刻亮度应有变化（呼吸/追光等）。"""
+    states = [TaskState.WORKING, TaskState.DONE] + [None] * 14
+    snapshots = {
+        tuple(render_cruise_ring(states, focus=15, t=i * 0.3)[:2 * SEG_LEDS])
+        for i in range(8)
+    }
+    assert len(snapshots) > 1
 
 
 def test_render_cruise_ring_focus_marker():
     states = [TaskState.QUEUED] * 16
-    ring = render_cruise_ring(states, focus=5)
+    t = 0.0
+    ring = render_cruise_ring(states, focus=5, t=t)
     fstart = 5 * SEG_LEDS
     # 焦点段：中间 2 颗满亮常亮作游标
     assert ring[fstart + 1] == FOCUS_BRIGHT
     assert ring[fstart + 2] == FOCUS_BRIGHT
-    # 焦点段两侧 2 颗保留段位亮度（QUEUED=低亮档，不是满亮）
-    assert ring[fstart] == SEG_IDLE_BRIGHT
-    assert ring[fstart + 3] == SEG_IDLE_BRIGHT
-    # 非焦点段没有满亮游标
+    # 焦点段两侧 2 颗仍跑 grid 同步动画（QUEUED 水波 1-4，不是满亮）
+    assert ring[fstart] == status_brightness(TaskState.QUEUED, 0, 5, t)
+    assert ring[fstart + 3] == status_brightness(TaskState.QUEUED, 3, 5, t)
+    assert ring[fstart] < FOCUS_BRIGHT
+    assert ring[fstart + 3] < FOCUS_BRIGHT
+    # 非焦点段没有满亮游标（QUEUED 水波上限 4）
     assert all(v < FOCUS_BRIGHT for v in ring[:fstart])
     assert all(v < FOCUS_BRIGHT for v in ring[fstart + SEG_LEDS:])
 
 
-def test_render_cruise_ring_focus_visible_on_active_segment():
-    # 聚焦活跃段时游标亮度必须比段位高一档（否则看不见焦点）
-    assert FOCUS_BRIGHT > SEG_ACTIVE_BRIGHT > SEG_IDLE_BRIGHT > SEG_EMPTY_BRIGHT
-    states = [TaskState.WORKING] + [None] * 15
-    ring = render_cruise_ring(states, focus=0)
-    assert ring[1] == FOCUS_BRIGHT and ring[2] == FOCUS_BRIGHT
-    assert ring[0] == SEG_ACTIVE_BRIGHT and ring[3] == SEG_ACTIVE_BRIGHT
-
-
-def test_segment_level_mapping():
-    for s in (TaskState.THINKING, TaskState.WORKING, TaskState.BLOCKED):
-        assert segment_level(s) == SEG_ACTIVE_BRIGHT
-    for s in (TaskState.QUEUED, TaskState.DONE, TaskState.ERROR):
-        assert segment_level(s) == SEG_IDLE_BRIGHT
+def test_render_cruise_ring_empty_segment_dark():
+    states = [None] * 16
+    ring = render_cruise_ring(states, focus=0, t=0.0)
+    seg2 = ring[2 * SEG_LEDS:(2 + 1) * SEG_LEDS]
+    assert seg2 == [0] * SEG_LEDS
 
 
 def test_cruise_controller_delta_threshold_and_wrap():

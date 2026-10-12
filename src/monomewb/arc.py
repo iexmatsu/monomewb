@@ -10,7 +10,8 @@
 设计定位（与 grid 互补）：
 - grid = 离散状态总览 + 点按；arc = 循环浏览 + 连续调节 + 环形进度。
 - ring 0 = 会话巡航环：grid 的 16 列映射为 16 段（每段 4 颗 LED），
-  段位静态三档常亮（活跃=亮 / 有任务=低亮 / 空=灭），亮游标 = 巡航焦点；
+  段的 4 颗 LED 逐点镜像 grid 该列状态区的 4 格动画（同一 status_brightness），
+  亮游标 = 巡航焦点；
   转动旋钮 0 移动焦点，按下切入该会话（等价 grid 按列 select）。
 - ring 1 = 回答滚轮：转动滚动当前会话的对话视图（.cr-message-list），
   按下跳到底部；环上亮窗 = 视口在全文中的位置与比例。
@@ -30,6 +31,8 @@ import time
 
 from pythonosc import udp_client, osc_message_builder, osc_message
 
+from .grid import status_brightness
+
 from .model import Task, TaskState
 from .serial import SERVER_PORT, DEFAULT_PREFIX
 
@@ -38,47 +41,38 @@ RING_LEDS = 64          # 每环 LED 数
 COLS = 16               # grid 列数 = 巡航段数
 SEG_LEDS = RING_LEDS // COLS  # 每段 LED 数（4）
 
-# 巡航环段位亮度（v2.4：静态三档常亮，不再动画——用户反馈各状态轮流
-# 闪烁"一会儿亮一会儿灭"既烦又不清晰）。
-# 活跃（agent 在干活/等批复）= 常亮；有任务但不活跃 = 低亮占位；空段 = 灭。
-SEG_ACTIVE_BRIGHT = 10  # THINKING / WORKING / BLOCKED
-SEG_IDLE_BRIGHT = 3     # QUEUED / DONE / ERROR（有任务，agent 没在跑）
-SEG_EMPTY_BRIGHT = 0    # 无任务
-
-# 焦点游标亮度（必须比 SEG_ACTIVE_BRIGHT 高一档，否则聚焦活跃段时不可见）
+# 焦点游标亮度（盖在段动画之上；焦点段中间 2 颗满亮常亮）
 FOCUS_BRIGHT = 15
 
-# 活跃状态集合（常亮档）
-_CRUISE_ACTIVE = (TaskState.THINKING, TaskState.WORKING, TaskState.BLOCKED)
-
-
-def segment_level(state: TaskState) -> int:
-    """巡航环段位的静态亮度（不含焦点游标）。活跃=常亮，否则低亮。"""
-    if state in _CRUISE_ACTIVE:
-        return SEG_ACTIVE_BRIGHT
-    return SEG_IDLE_BRIGHT
+SEG_EMPTY_BRIGHT = 0  # 空段 = 灭
 
 
 def render_cruise_ring(
     col_states: list[TaskState | None],
     focus: int,
+    t: float,
 ) -> list[int]:
     """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段中间 2 颗满亮作游标。
 
     col_states[i] = 第 i 列任务状态（None=空列，完全不点亮）。
     返回 64 级亮度列表。
 
-    v2.4：段显示改为静态三档（活跃常亮 10 / 有任务低亮 3 / 空段灭 0），
-    所有活跃段同时点亮、不再轮流闪烁。焦点游标（v2.0 起）仍只点亮
-    焦点段中间 2 颗（满亮 15），与段位亮度拉开档位差。
+    v2.5：段的 4 颗 LED **逐点镜像 grid 对应列的状态区 4 格**——
+    段 seg 的第 k 颗 LED = grid.status_brightness(state, row=k, col=seg, t)，
+    水波/随机亮灭/跑马灯/慢闪/呼吸与 grid 完全同步同相，
+    两块硬件读起来是同一套语言（v2.4 的静态三档仅存活一天即被取代：
+    用户要的"不烦"是"与 grid 一致的可预期变化"，而非静止）。
+    焦点游标（v2.0 起）盖在焦点段中间 2 颗上（满亮 15）。
     """
     ring = [0] * RING_LEDS
     for seg in range(COLS):
         state = col_states[seg]
-        base = SEG_EMPTY_BRIGHT if state is None else segment_level(state)
         start = seg * SEG_LEDS
+        if state is None:
+            continue  # 空段灭（ring 已初始化为 0）
         for k in range(SEG_LEDS):
-            ring[start + k] = base
+            # LED k ↔ grid 状态区第 k 行（y=k），列 = seg
+            ring[start + k] = status_brightness(state, k, seg, t)
     # 焦点游标：中间 2 颗常亮（空列也可聚焦——等价 grid 空列新建）
     fstart = (focus % COLS) * SEG_LEDS
     ring[fstart + 1] = FOCUS_BRIGHT

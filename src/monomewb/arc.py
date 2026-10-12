@@ -114,11 +114,14 @@ class CruiseController:
 
     增量累积制：arc 每格物理 detent 报若干 delta（实测通常 ±1~±4/格，
     与转速有关），累积满 _STEP 步进一格焦点，避免轻碰乱跳。
+    _STEP 越大越"钝"（拧同样角度移动的格数越少）。
     """
 
-    _STEP = 8  # 累积多少 delta 步进一格焦点
+    _STEP = 16  # 累积多少 delta 步进一格焦点（v1.9：8→16，用户反馈太敏感）
 
-    def __init__(self) -> None:
+    def __init__(self, step: int | None = None) -> None:
+        if step is not None:
+            self._STEP = max(1, step)
         self.focus = 0
         self._acc = 0
 
@@ -156,11 +159,14 @@ class ScrollController:
     与巡航同为增量累积制。每次满 _STEP 产生一个滚动 tick（由调用方换算成
     像素发给 CDP）。fraction/span 由 CDP 轮询校正（真实 scrollTop），
     转动时本地先乐观更新（动画即时反馈，不等 CDP 往返）。
+    _STEP 越大越"钝"。
     """
 
-    _STEP = 8  # 累积多少 delta 产生一个滚动 tick
+    _STEP = 16  # 累积多少 delta 产生一个滚动 tick（v1.9：8→16，用户反馈太敏感）
 
-    def __init__(self) -> None:
+    def __init__(self, step: int | None = None) -> None:
+        if step is not None:
+            self._STEP = max(1, step)
         self.fraction = 1.0     # 视口位置 0=顶 1=底（默认在底部，会话常态）
         self.span = 0.1         # 视口占全文比例 0..1
         self.viewport_px = 800  # 视口像素高（CDP 轮询校正；用于 tick→像素换算）
@@ -227,12 +233,14 @@ class ApprovalController:
     转动移动游标（环绕），按下确认（由调用方发 CDP 点击）。
     """
 
-    def __init__(self) -> None:
+    _STEP = 16  # 累积多少 delta 步进一个选项（v1.9：8→16，与其他环一致）
+
+    def __init__(self, step: int | None = None) -> None:
+        if step is not None:
+            self._STEP = max(1, step)
         self.options: list[str] = []
         self.sel = 0
         self._acc = 0
-
-    _STEP = 8
 
     @property
     def active(self) -> bool:

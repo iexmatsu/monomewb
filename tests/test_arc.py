@@ -58,7 +58,7 @@ def test_segment_brightness_done_breathes():
 
 
 def test_cruise_controller_delta_threshold_and_wrap():
-    c = CruiseController()
+    c = CruiseController(step=8)  # 显式小阈值验证累积逻辑（默认 16 偏钝）
     # 不满阈值不动
     assert c.apply_delta(3) == 0
     assert c.apply_delta(3) == 0
@@ -73,7 +73,7 @@ def test_cruise_controller_delta_threshold_and_wrap():
 
 
 def test_cruise_controller_confirm_and_sync():
-    c = CruiseController()
+    c = CruiseController(step=8)
     c.apply_delta(8 * 3)
     assert c.confirm() == 3
     c.sync_focus(7)
@@ -87,7 +87,7 @@ def test_cruise_controller_confirm_and_sync():
 # ---------- ring 1：回答滚轮 ----------
 
 def test_scroll_controller_ticks_and_clamp():
-    s = ScrollController()
+    s = ScrollController(step=8)
     s.sync(1.0, 0.2)  # 在底部，视口占 20%
     # 不满阈值无 tick
     assert s.apply_delta(3) == 0
@@ -104,7 +104,7 @@ def test_scroll_controller_ticks_and_clamp():
 
 
 def test_scroll_controller_jump_bottom_and_sync():
-    s = ScrollController()
+    s = ScrollController(step=8)
     s.sync(0.3, 0.5)
     s.jump_bottom()
     assert s.fraction == 1.0
@@ -129,7 +129,7 @@ def test_render_scroll_ring_shape_and_window():
 # ---------- ring 2：审批选择器 ----------
 
 def test_approval_controller_lifecycle():
-    a = ApprovalController()
+    a = ApprovalController(step=8)
     assert not a.active
     assert a.confirm() is None
     assert a.apply_delta(16) == 0  # 无选项时游标恒 0

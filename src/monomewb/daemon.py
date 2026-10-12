@@ -385,8 +385,14 @@ def run() -> None:
     # ring 1 = 回答滚轮、ring 2 = 审批选择器、ring 3 = 子 agent 监视。
     # 没有插 arc 时静默跳过，不影响 grid 主链路。
     arc: ArcConnection | None = None
-    cruise = CruiseController()
-    scroller = ScrollController()
+    # 灵敏度可用环境变量微调（数值越大越钝，默认 16）：
+    #   set MONOMEWB_ARC_CRUISE_STEP=24 / set MONOMEWB_ARC_SCROLL_STEP=24
+    cruise = CruiseController(
+        step=int(os.environ.get("MONOMEWB_ARC_CRUISE_STEP", "16"))
+    )
+    scroller = ScrollController(
+        step=int(os.environ.get("MONOMEWB_ARC_SCROLL_STEP", "16"))
+    )
     approval = ApprovalController()
     subagent_statuses: list[str] = []  # ring 3：焦点会话的子 agent 状态（worker 线程填）
     try:

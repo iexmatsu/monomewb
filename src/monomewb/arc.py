@@ -10,7 +10,7 @@
 设计定位（与 grid 互补）：
 - grid = 离散状态总览 + 点按；arc = 循环浏览 + 连续调节 + 环形进度。
 - ring 0 = 会话巡航环：grid 的 16 列映射为 16 段（每段 4 颗 LED），
-  段动画复刻列状态（跑马灯/呼吸/慢闪/水波），亮游标 = 巡航焦点；
+  段位静态三档常亮（活跃=亮 / 有任务=低亮 / 空=灭），亮游标 = 巡航焦点；
   转动旋钮 0 移动焦点，按下切入该会话（等价 grid 按列 select）。
 - ring 1 = 回答滚轮：转动滚动当前会话的对话视图（.cr-message-list），
   按下跳到底部；环上亮窗 = 视口在全文中的位置与比例。
@@ -38,73 +38,44 @@ RING_LEDS = 64          # 每环 LED 数
 COLS = 16               # grid 列数 = 巡航段数
 SEG_LEDS = RING_LEDS // COLS  # 每段 LED 数（4）
 
-# 巡航环各状态的段内动画参数（与 grid 的状态语义对齐，但适配环形小段）
-# QUEUED/ERROR=微光水波、THINKING=随机亮灭、WORKING=追光、BLOCKED=慢闪、DONE=呼吸
-_CRUISE_BASE: dict[TaskState, tuple[int, int]] = {
-    TaskState.QUEUED: (1, 3),
-    TaskState.THINKING: (0, 8),
-    TaskState.WORKING: (6, 12),
-    TaskState.BLOCKED: (0, 15),
-    TaskState.DONE: (4, 15),
-    TaskState.ERROR: (1, 3),
-}
+# 巡航环段位亮度（v2.4：静态三档常亮，不再动画——用户反馈各状态轮流
+# 闪烁"一会儿亮一会儿灭"既烦又不清晰）。
+# 活跃（agent 在干活/等批复）= 常亮；有任务但不活跃 = 低亮占位；空段 = 灭。
+SEG_ACTIVE_BRIGHT = 10  # THINKING / WORKING / BLOCKED
+SEG_IDLE_BRIGHT = 3     # QUEUED / DONE / ERROR（有任务，agent 没在跑）
+SEG_EMPTY_BRIGHT = 0    # 无任务
 
-# 焦点游标亮度（叠加在段动画之上）
+# 焦点游标亮度（必须比 SEG_ACTIVE_BRIGHT 高一档，否则聚焦活跃段时不可见）
 FOCUS_BRIGHT = 15
 
-
-def _hash_noise(seed: int, t_bucket: int) -> int:
-    """确定性伪随机（THINKING 段用），同 grid 的电子管矩阵思路。"""
-    x = (seed * 2654435761 + t_bucket * 40503) & 0xFFFFFFFF
-    x ^= x >> 13
-    x = (x * 1274126177) & 0xFFFFFFFF
-    x ^= x >> 16
-    return x
+# 活跃状态集合（常亮档）
+_CRUISE_ACTIVE = (TaskState.THINKING, TaskState.WORKING, TaskState.BLOCKED)
 
 
-def segment_brightness(state: TaskState, seg: int, t: float) -> int:
-    """巡航环第 seg 段（4 颗 LED）在 t 时刻的基准亮度（不含焦点游标）。"""
-    lo, hi = _CRUISE_BASE[state]
-    if state is TaskState.DONE:
-        # 呼吸：整段同步正弦（2.4s 周期，与 grid 一致）
-        v = (math.sin(2.0 * math.pi * t / 2.4) + 1.0) / 2.0
-        return lo + round((hi - lo) * v)
-    if state is TaskState.BLOCKED:
-        return hi if (t % 1.0) < 0.5 else lo
-    if state is TaskState.WORKING:
-        # 追光：亮点沿环流动（每段相位错开）
-        phase = (t * 1.5 - seg * 0.06) % 1.0
-        v = max(0.0, math.sin(2.0 * math.pi * phase))
-        return lo + round((hi - lo) * v)
-    if state is TaskState.THINKING:
-        bucket = int(t * 8)
-        return hi if _hash_noise(seg, bucket) % 3 == 0 else lo
-    # QUEUED / ERROR：微光 + 缓慢波动
-    v = (math.sin(2.0 * math.pi * (t * 0.35 - seg * 0.05)) + 1.0) / 2.0
-    return lo + round((hi - lo) * v)
+def segment_level(state: TaskState) -> int:
+    """巡航环段位的静态亮度（不含焦点游标）。活跃=常亮，否则低亮。"""
+    if state in _CRUISE_ACTIVE:
+        return SEG_ACTIVE_BRIGHT
+    return SEG_IDLE_BRIGHT
 
 
 def render_cruise_ring(
     col_states: list[TaskState | None],
     focus: int,
-    t: float,
 ) -> list[int]:
-    """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段中间 2 颗常亮作游标。
+    """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段中间 2 颗满亮作游标。
 
-    col_states[i] = 第 i 列任务状态（None=空列，画 0/1 微光占位）。
+    col_states[i] = 第 i 列任务状态（None=空列，完全不点亮）。
     返回 64 级亮度列表。
 
-    焦点游标设计（v2.0）：只把焦点段**中间 2 颗**点亮为满亮度常亮，
-    两侧 2 颗继续跑该列的状态动画——焦点与任务状态同时可见
-    （此前 4 颗全亮会把 WORKING 跑马灯/DONE 呼吸整个盖住）。
+    v2.4：段显示改为静态三档（活跃常亮 10 / 有任务低亮 3 / 空段灭 0），
+    所有活跃段同时点亮、不再轮流闪烁。焦点游标（v2.0 起）仍只点亮
+    焦点段中间 2 颗（满亮 15），与段位亮度拉开档位差。
     """
     ring = [0] * RING_LEDS
     for seg in range(COLS):
         state = col_states[seg]
-        if state is None:
-            base = 1  # 空列占位微光
-        else:
-            base = segment_brightness(state, seg, t)
+        base = SEG_EMPTY_BRIGHT if state is None else segment_level(state)
         start = seg * SEG_LEDS
         for k in range(SEG_LEDS):
             ring[start + k] = base

@@ -697,11 +697,14 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 
 - 数据源 = 巡航**焦点会话**的 transcript（`~/.workbuddy/projects/<dir>/<sid>.jsonl`，
   与 tts 同文件，本地读取不走 CDP）。
-- 解析（`subagents.parse_subagents`，纯函数）：Agent/Task 工具调用按 call_id 配对——
-  Responses 风格 `function_call`/`function_call_output` + 兼容 Anthropic 风格
-  `tool_use`/`tool_result`；未配对 = running，输出含 error/failed/失败 = error。
-- 环渲染：最近 8 个子 agent 各一段（8 LED）：running=追光（6-12）、done=呼吸（4-10，
-  2.4s）、error=慢闪（0-12，1Hz）；空段灭。焦点空列/非会话任务整环灭。
+- 解析（`subagents.parse_subagents`，纯函数）：Agent/Task 工具调用按 `callId` 配对。
+  **真实格式**（v2.6 实测）：`function_call` / `function_call_result`（带
+  `status:"completed"`），字段是驼峰 `callId`；兼容旧 Responses 风格
+  （call_id / function_call_output）与 Anthropic 风格 tool_use/tool_result。
+  工具名**精确匹配** {agent, task}——子串匹配会把 TaskCreate/TaskUpdate 等
+  任务清单工具误判成子 agent（v2.6 修复：实测一个会话误判 57 个）。
+- **只显示正在运行（running）的子 agent**（v2.6）：已结束的 done/error 不占段，
+  没有运行中的子 agent = 整环灭。环渲染：running=追光（6-12），最多 8 段。
 - 调试入口：`python -m monomewb.subagents <session_id>` 打印解析结果（真机验证用）。
 
 ### 14.6.1 横向滚动窗口（ring 3 转动，v2.2）
@@ -778,3 +781,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 2.3 | 2026-10-13 | **修复 arc 旋钮事件积压导致整体卡顿**（14.9）：主循环原每帧只取 1 条旋钮事件（30/s），快拧时编码器报数远超消化速度 → 缓冲区积压、后续环操作排队延迟数秒。改为每帧排空全部事件、同环 delta 合并一次应用、press 一帧最多一次（叠加 400ms 防抖） |
 | 2.4 | 2026-10-13 | **巡航环段显示改静态三档常亮**（14.3）：用户反馈逐状态动画"一会儿亮一会儿灭"既烦又不清晰。改为活跃（THINKING/WORKING/BLOCKED）=常亮 10 全环同步点亮、有任务不活跃（QUEUED/DONE/ERROR）=低亮 3、空段=灭 0；焦点游标保持中间 2 颗满亮 15（比活跃档高一档保持可见） |
 | 2.5 | 2026-10-13 | **巡航环段改为逐点镜像 grid 状态区**（14.3，取代同日 v2.4）：段 seg 第 k 颗 LED = `grid.status_brightness(state, k, seg, t)`，水波/随机亮灭/跑马灯/慢闪/呼吸与 grid 完全同步同相——用户澄清"不烦"的标准是"与 grid 一致的可预期变化"而非静止；焦点游标仍盖中间 2 颗满亮 15；`segment_level`/静态档位常量移除 |
+| 2.6 | 2026-10-13 | **修复 ring 3 子 agent 监视"无子 agent 却全亮"**（14.6）：三重 bug——①工具名子串匹配把 TaskCreate/TaskUpdate 等任务清单工具误判为子 agent（实测一个会话 57 个）；②结束记录类型实为 `function_call_result`（非 function_call_output）从未配上对；③配对字段实为驼峰 `callId`（非 call_id）。后果：误判记录全部卡 running、追光铺满整环。修复：工具名精确匹配 + 真实格式配对 + **只显示正在运行的子 agent**（done/error 不占段，无运行=整环灭）；真实 transcript 验证误判会话归零 |

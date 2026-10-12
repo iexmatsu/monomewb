@@ -87,10 +87,14 @@ def render_cruise_ring(
     focus: int,
     t: float,
 ) -> list[int]:
-    """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段叠加亮游标。
+    """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段中间 2 颗常亮作游标。
 
     col_states[i] = 第 i 列任务状态（None=空列，画 0/1 微光占位）。
     返回 64 级亮度列表。
+
+    焦点游标设计（v2.0）：只把焦点段**中间 2 颗**点亮为满亮度常亮，
+    两侧 2 颗继续跑该列的状态动画——焦点与任务状态同时可见
+    （此前 4 颗全亮会把 WORKING 跑马灯/DONE 呼吸整个盖住）。
     """
     ring = [0] * RING_LEDS
     for seg in range(COLS):
@@ -102,10 +106,10 @@ def render_cruise_ring(
         start = seg * SEG_LEDS
         for k in range(SEG_LEDS):
             ring[start + k] = base
-    # 焦点游标：焦点段的 4 颗全亮（空列也可聚焦——等价 grid 空列新建）
+    # 焦点游标：中间 2 颗常亮（空列也可聚焦——等价 grid 空列新建）
     fstart = (focus % COLS) * SEG_LEDS
-    for k in range(SEG_LEDS):
-        ring[fstart + k] = FOCUS_BRIGHT
+    ring[fstart + 1] = FOCUS_BRIGHT
+    ring[fstart + 2] = FOCUS_BRIGHT
     return ring
 
 

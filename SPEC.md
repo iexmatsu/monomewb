@@ -656,9 +656,10 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 - grid 的 16 列映射为环上 16 段（每段 4 颗 LED）；段动画复刻列状态：
   QUEUED/ERROR=微光水波（1-3）、THINKING=随机亮灭（0/8）、WORKING=追光（6-12，沿环流动）、
   BLOCKED=慢闪（0-15，1Hz）、DONE=同步呼吸（4-15，2.4s）；空列=占位微光 1。
-- **亮游标**（15 满亮 × 4 颗）= 巡航焦点；转动旋钮 0 移动焦点（增量累积制，
-  满 8 delta 步进一格，环绕）；按下旋钮 0 = 切入焦点列会话（等价 grid 按列 select）；
-  焦点列是空列 = 新建任务（等价 grid 空列 y0~3）。
+- **亮游标** = 焦点段**中间 2 颗** 15 满亮常亮（v2.0：原为 4 颗全亮，会盖住状态动画；
+  现在两侧 2 颗继续跑该列状态动画，焦点与状态同时可见）；转动旋钮 0 移动焦点
+  （增量累积制，满 16 delta 步进一格，环绕）；按下旋钮 0 = 切入焦点列会话
+  （等价 grid 按列 select）；焦点列是空列 = 新建任务（等价 grid 空列 y0~3）。
 - grid 按列 select 时巡航焦点跟随（`CruiseController.sync_focus`）。
 - 巡航数据来源 = daemon 已有的 `store.tasks`（无需额外 CDP）；按下才走 CDP（后台 worker）。
 
@@ -737,3 +738,5 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.6 | 2026-10-12 | **收起文件夹的会话从 grid 消失**（11.5）：反编译确认收起时会话项 DOM 保留、仅外层容器加 `_collapsed_` class；`list_conversations` 过滤收起文件夹内的会话，收起的列随 5s 同步消失、展开回归 |
 | 1.7 | 2026-10-12 | **monome arc 集成：会话巡航环**（第 14 章）：ring 0 映射 16 列状态（段动画复刻列状态语义），转动旋钮移动亮游标、按下切入会话（空列=新建）；设备枚举按 dev_type 区分 grid/arc（防错连）；arc 为可选设备，未插入静默跳过；真机冒烟通过（M0152775 monome arc G） |
 | 1.8 | 2026-10-12 | **arc ring 1/2/3 全量交付**（14.4-14.8）：①ring 1 回答滚轮——转动滚 `.cr-message-list`（1 tick≈半视口）、按下跳底，亮窗=视口位置/比例（乐观更新+2s 轮询校正，滚动真机实测通过）；②ring 2 审批选择器——`.conversation-high-credit-approval__option` 选项均分圆环、转动移游标、按下 CDP 点击（i18n 文案确认：允许/本次会话始终允许/拒绝）；③ring 3 子 agent 监视——焦点会话 transcript 的 Agent/Task function_call 配对（`subagents.py`，最近 8 个分段：追光/呼吸/慢闪）；④14.7 视图状态轮询（2s，cdp-worker，主循环零 IO）；⑤14.8 确认 arc 灯珠单色白光、协议无颜色通道，暖黄不可软件实现 |
+| 1.9 | 2026-10-12 | **arc 转动灵敏度下调**：巡航/滚动/审批步进阈值 `_STEP` 8→16（用户反馈拧起来过于敏感）；`_STEP` 改为构造参数，巡航/滚动可用 `MONOMEWB_ARC_CRUISE_STEP` / `MONOMEWB_ARC_SCROLL_STEP` 环境变量微调 |
+| 2.0 | 2026-10-13 | **巡航焦点游标改为中间 2 颗常亮**（14.3）：原 4 颗全亮会盖住焦点列的状态动画（聚焦到 WORKING 列反而看不见跑马灯）；改为焦点段中间 2 颗 15 常亮作选中标记、两侧 2 颗继续跑状态动画，焦点与任务状态同时可见 |

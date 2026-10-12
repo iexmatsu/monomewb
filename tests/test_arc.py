@@ -21,10 +21,24 @@ def test_render_cruise_ring_focus_marker():
     states = [TaskState.QUEUED] * 16
     ring = render_cruise_ring(states, focus=5, t=0.0)
     fstart = 5 * SEG_LEDS
-    assert ring[fstart:fstart + SEG_LEDS] == [FOCUS_BRIGHT] * SEG_LEDS
+    # 焦点段：中间 2 颗满亮常亮作游标
+    assert ring[fstart + 1] == FOCUS_BRIGHT
+    assert ring[fstart + 2] == FOCUS_BRIGHT
+    # 焦点段两侧 2 颗保留状态动画（QUEUED 水波 1-3，不是满亮）
+    assert ring[fstart] < FOCUS_BRIGHT
+    assert ring[fstart + 3] < FOCUS_BRIGHT
     # 非焦点段没有满亮游标
     assert all(v < FOCUS_BRIGHT for v in ring[:fstart])
     assert all(v < FOCUS_BRIGHT for v in ring[fstart + SEG_LEDS:])
+
+
+def test_render_cruise_ring_focus_keeps_state_animation():
+    # 聚焦到 WORKING 列时，状态动画仍可见（两侧 2 颗不是常亮）
+    states = [TaskState.WORKING] + [None] * 15
+    ring = render_cruise_ring(states, focus=0, t=0.31)
+    assert ring[1] == FOCUS_BRIGHT and ring[2] == FOCUS_BRIGHT
+    outer = (ring[0], ring[3])
+    assert all(6 <= v <= 12 for v in outer)  # WORKING 追光区间
 
 
 def test_render_cruise_ring_empty_col_dim_placeholder():

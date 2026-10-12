@@ -5,10 +5,12 @@ from monomewb.model import Task, TaskState
 from monomewb.session_sync import merge_sessions
 
 
-def _session(sid: str, title: str, running: bool = True, tag: str = "") -> dict:
+def _session(sid: str, title: str, running: bool = True, tag: str = "",
+             unread: bool = False) -> dict:
     # running 默认 True：模拟「会话仍在运行」的常规情形，
     # 不触发 CDP 纠偏（running=False 会把卡死的 WORKING/THINKING 纠为 QUEUED）
-    return {"id": sid, "title": title, "selected": False, "running": running, "tag": tag}
+    return {"id": sid, "title": title, "selected": False, "running": running,
+            "tag": tag, "unread": unread}
 
 
 def test_merge_adds_new_sessions_as_queued():
@@ -103,27 +105,48 @@ def test_cdp_correction_keeps_active_when_running():
         assert changed is False
 
 
-def test_cdp_tag_done_and_pending():
-    # 「已完成」→ DONE 呼吸灯；「待确认」→ BLOCKED 慢闪
-    existing = [
-        Task(id="hook:a", label="A", progress=1, state=TaskState.WORKING),
-        Task(id="hook:b", label="B", progress=1, state=TaskState.WORKING),
-    ]
-    sessions = [
-        _session("a", "A", running=False, tag="已完成"),
-        _session("b", "B", running=True, tag="待确认"),
-    ]
-    merged, changed = merge_sessions(existing, sessions)
+def test_cdp_unread_dot_marks_done_and_read_returns_to_queued():
+    # 未读小绿点（_unreadDot_）= 任务正常完成且未查看 → DONE 呼吸灯；
+    # 绿点消失（用户已查看）→ 回到 QUEUED 水波
+    existing = [Task(id="hook:a", label="A", progress=1, state=TaskState.WORKING)]
+    merged, changed = merge_sessions(
+        existing, [_session("a", "A", running=False, unread=True)])
     ta = next(x for x in merged if x.id == "hook:a")
-    tb = next(x for x in merged if x.id == "hook:b")
     assert ta.state is TaskState.DONE
+    assert changed is True
+
+    # 用户查看后绿点消失 → 回水波
+    merged2, changed2 = merge_sessions(
+        merged, [_session("a", "A", running=False, unread=False)])
+    ta2 = next(x for x in merged2 if x.id == "hook:a")
+    assert ta2.state is TaskState.QUEUED
+    assert changed2 is True
+
+
+def test_cdp_unread_does_not_override_running():
+    # 正在运行（旋转菊花）时即使残留绿点也不动活跃状态
+    existing = [Task(id="hook:a", label="A", progress=1, state=TaskState.WORKING)]
+    merged, changed = merge_sessions(
+        existing, [_session("a", "A", running=True, unread=True)])
+    ta = next(x for x in merged if x.id == "hook:a")
+    assert ta.state is TaskState.WORKING
+    assert changed is False
+
+
+def test_cdp_tag_pending_blocks():
+    # 「待确认」标签 → BLOCKED 慢闪（等待审批）
+    existing = [Task(id="hook:b", label="B", progress=1, state=TaskState.WORKING)]
+    merged, changed = merge_sessions(
+        existing, [_session("b", "B", running=False, tag="待确认")])
+    tb = next(x for x in merged if x.id == "hook:b")
     assert tb.state is TaskState.BLOCKED
     assert changed is True
 
 
 def test_cdp_correction_does_not_touch_terminal_or_queued():
-    # 终态（DONE/ERROR）与空闲态不被纠偏影响
-    for state in (TaskState.DONE, TaskState.ERROR, TaskState.QUEUED):
+    # ERROR 与空闲态不被纠偏影响
+    # （DONE 不在此列：DONE 且绿点消失 = 已读，应回 QUEUED，见上用例）
+    for state in (TaskState.ERROR, TaskState.QUEUED):
         existing = [Task(id="hook:a", label="A", progress=0, state=state)]
         merged, changed = merge_sessions(existing, [_session("a", "A", running=False)])
         t = next(x for x in merged if x.id == "hook:a")

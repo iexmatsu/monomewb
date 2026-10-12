@@ -151,11 +151,15 @@ def build_click_js(session_id: str) -> str:
 
 
 def build_list_js() -> str:
-    """生成枚举会话列表的 JS（返回 [{id, title, selected, running, tag}]）。
+    """生成枚举会话列表的 JS（返回 [{id, title, selected, running, tag, unread}]）。
 
     running：卡片内存在旋转菊花（wb-icon--spin）= agent 正在运行。
-    tag：状态标签文字（如「待确认」「已完成」），无则空串。
-    这两个字段是 CDP 侧的真实状态，用于纠正 hook 事件竞态导致的卡死状态。
+    tag：状态标签文字（如「待确认」），无则空串（实测很少出现，仅作辅助）。
+    unread：卡片头部存在未读小绿点（_unreadDot_）= 任务完成且用户未查看。
+    这三个字段是 CDP 侧的真实状态，用于纠正 hook 事件竞态导致的卡死状态；
+    其中 unread 是 WorkBuddy 自己维护的「完成未读」标记（前端反编译确认：
+    会话卡片在 hasUnread 时渲染 <span class="_unreadDot_...">），是判定
+    「任务正常跑完」最可靠的信号。
     """
     return (
         "(() => [...document.querySelectorAll('.conversation-item')].map(el => ({"
@@ -163,7 +167,8 @@ def build_list_js() -> str:
         "title: (el.innerText || '').replace(/\\s+/g,' ').trim().slice(0,60),"
         "selected: !!el.querySelector('.' + '_selected_1ufy3_20'),"
         "running: !!el.querySelector('.wb-icon--spin'),"
-        "tag: ((el.querySelector('.cb-agent-card__status-tag')||{}).innerText||'').trim()"
+        "tag: ((el.querySelector('.cb-agent-card__status-tag')||{}).innerText||'').trim(),"
+        "unread: !!el.querySelector('[class*=_unreadDot_]')"
         "})))()"
     )
 

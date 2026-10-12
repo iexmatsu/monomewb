@@ -25,7 +25,7 @@ def merge_sessions(
 ) -> tuple[list[Task], bool]:
     """把会话列表合并进任务列表，返回 (新任务列表, 是否有变化)。
 
-    sessions 是 [{id, title, selected, running, tag}]（来自 CDP list_conversations）。
+    sessions 是 [{id, title, selected, running, tag, unread}]（来自 CDP list_conversations）。
     规则：
     - 会话 id -> "hook:<id>" 任务；title -> label（截断由调用方决定，这里原样）。
     - 已存在的会话任务：保留其 state/progress/priority/paused（不覆盖 hook 推进的状态），
@@ -37,7 +37,9 @@ def merge_sessions(
       曾出现「用户结束后任务永远卡 WORKING 跑马灯」）。每 5s 纠一次：
       - running=True（旋转菊花）且任务非活跃 → 不动作（等 hook 推进，避免抖动）
       - running=False 但任务是 WORKING/THINKING → 卡死，纠为 QUEUED（水波）
-      - tag 含「已完成」→ DONE（呼吸灯）
+      - unread=True（未读小绿点）→ DONE（呼吸灯）：WorkBuddy 自维护的「完成未读」
+        标记，是「任务正常跑完」最可靠的信号（前端反编译确认 _unreadDot_）
+      - 任务 DONE 但 unread=False 且未运行 → 用户已查看，回 QUEUED（水波）
       - tag 含「待确认」→ BLOCKED（慢闪，等待审批）
     """
     others = [t for t in existing if not t.id.startswith("hook:")]
@@ -68,15 +70,24 @@ def merge_sessions(
             # CDP 状态纠偏（hook 竞态兜底）
             tag = str(s.get("tag", ""))
             running = bool(s.get("running"))
-            if "已完成" in tag and t.state is not TaskState.DONE:
+            unread = bool(s.get("unread"))
+            if running:
+                # 正在运行：不动作（等 hook 推进，避免抖动）
+                pass
+            elif unread and t.state is not TaskState.DONE:
+                # 未读小绿点 = 任务完成且用户未查看 → 呼吸灯
                 t.state = TaskState.DONE
                 t.idle_since = None
+                changed = True
+            elif not unread and t.state is TaskState.DONE:
+                # 绿点消失（用户已查看）→ 回到水波
+                t.state = TaskState.QUEUED
                 changed = True
             elif "待确认" in tag and t.state is not TaskState.BLOCKED:
                 t.state = TaskState.BLOCKED
                 t.idle_since = None
                 changed = True
-            elif not running and t.state in (TaskState.WORKING, TaskState.THINKING):
+            elif t.state in (TaskState.WORKING, TaskState.THINKING):
                 # 侧边栏已无运行标记但状态卡在活跃态 = hook 事件乱序导致卡死
                 # （如 Stop 后迟到的 PostToolUse 又置回 WORKING）。纠为空闲。
                 t.state = TaskState.QUEUED

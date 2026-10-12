@@ -427,6 +427,12 @@ MCP 工具(短生命周期) ──写──> 共享状态文件 state.json ─�
 - **cancel 即时反馈**：ERROR 状态由主循环立即回写并渲染（不等 worker 的 CDP 往返）；worker 完成停止后再回写一次。
 - **熔断器**（`session_switch._connect`）：一次连接失败后进入 8s 冷却，期间所有 CDP 调用**立即**抛 `CdpError`（0ms，不发起网络请求）；冷却结束允许下一次真实尝试，成功则自动关闭熔断。CDP 长时间不可用时，每个周期最多只有一次真实超时，且发生在 worker 线程，渲染永不冻结。
 
+### 7.8 输入事件防重放与防抖（v2.1）
+
+- **问题**：daemon 重启后，serialosc 会把停机期间积压的按键/旋钮事件**陆续**重放给新注册端口（几十~几百毫秒内流式到达）。启动时的瞬时清空（poll 到 None 即止）有竞态：清空跑完重放才到 → 被当成新按下（实测：重启后爆发一串空列"巡航确认" → 自动新建任务；积压 y=5 → 自动开语音）。
+- **启动宽限期**：连接后 1s（`MONOMEWB_INPUT_GRACE_SEC`）内到达的所有 grid/arc 事件一律丢弃（渲染正常开始，不阻塞启动）；宽限期结束打印丢弃计数。
+- **arc 按下防抖**：enc/key press 最小间隔 400ms（`MONOMEWB_ARC_CONFIRM_DEBOUNCE_SEC`），免疫旋钮开关机械抖动/拧动扭矩误触。
+
 ## 8. 非目标（当前范围外）
 
 以下能力**明确不在当前迭代**，后续再做：
@@ -740,3 +746,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.8 | 2026-10-12 | **arc ring 1/2/3 全量交付**（14.4-14.8）：①ring 1 回答滚轮——转动滚 `.cr-message-list`（1 tick≈半视口）、按下跳底，亮窗=视口位置/比例（乐观更新+2s 轮询校正，滚动真机实测通过）；②ring 2 审批选择器——`.conversation-high-credit-approval__option` 选项均分圆环、转动移游标、按下 CDP 点击（i18n 文案确认：允许/本次会话始终允许/拒绝）；③ring 3 子 agent 监视——焦点会话 transcript 的 Agent/Task function_call 配对（`subagents.py`，最近 8 个分段：追光/呼吸/慢闪）；④14.7 视图状态轮询（2s，cdp-worker，主循环零 IO）；⑤14.8 确认 arc 灯珠单色白光、协议无颜色通道，暖黄不可软件实现 |
 | 1.9 | 2026-10-12 | **arc 转动灵敏度下调**：巡航/滚动/审批步进阈值 `_STEP` 8→16（用户反馈拧起来过于敏感）；`_STEP` 改为构造参数，巡航/滚动可用 `MONOMEWB_ARC_CRUISE_STEP` / `MONOMEWB_ARC_SCROLL_STEP` 环境变量微调 |
 | 2.0 | 2026-10-13 | **巡航焦点游标改为中间 2 颗常亮**（14.3）：原 4 颗全亮会盖住焦点列的状态动画（聚焦到 WORKING 列反而看不见跑马灯）；改为焦点段中间 2 颗 15 常亮作选中标记、两侧 2 颗继续跑状态动画，焦点与任务状态同时可见 |
+| 2.1 | 2026-10-13 | **修复重启后"自动新建任务+自动开语音"**（7.8）：根因是 serialosc 在 daemon 重启后把停机期间积压的按键/旋钮事件**流式重放**给新注册端口，而启动瞬时清空有竞态（清空跑完重放才到）。修复：①启动 1s 宽限期（`MONOMEWB_INPUT_GRACE_SEC`）内丢弃全部 grid/arc 输入事件；②arc 按下确认 400ms 防抖（`MONOMEWB_ARC_CONFIRM_DEBOUNCE_SEC`），免疫旋钮开关机械抖动 |

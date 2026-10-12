@@ -419,6 +419,19 @@ def run() -> None:
         if drained:
             print(f"[daemon] 丢弃 {drained} 条积压按键事件", flush=True)
 
+    # 启动宽限期（v2.1）：上面的瞬时清空有竞态——serialosc 的重放流是在
+    # 注册后几十~几百毫秒才**陆续**到达的，清空跑完重放才到，会被当成新按下
+    # （实测：重启后立刻爆发一串"巡航确认 空列"→ 自动新建任务、y=5 → 自动语音）。
+    # 宽限期内到达的所有 grid/arc 事件一律丢弃（渲染正常开始，不阻塞启动）。
+    INPUT_GRACE_SEC = float(os.environ.get("MONOMEWB_INPUT_GRACE_SEC", "1.0"))
+    input_ignore_until = time.monotonic() + INPUT_GRACE_SEC
+    grace_dropped = 0
+    # arc 按下确认防抖（v2.1）：免疫旋钮开关机械抖动/拧动扭矩误触。
+    ARC_CONFIRM_DEBOUNCE_SEC = float(
+        os.environ.get("MONOMEWB_ARC_CONFIRM_DEBOUNCE_SEC", "0.4")
+    )
+    last_arc_confirm = 0.0
+
     def render_and_send(t: float | None = None) -> None:
         if t is None:
             grid.render(store.tasks)
@@ -539,8 +552,18 @@ def run() -> None:
             render_and_send(frame_start)
 
             # 3. 轮询按键（仅设备已连接时）
+            in_grace = frame_start < input_ignore_until
+            if not in_grace and grace_dropped:
+                print(
+                    f"[daemon] 启动宽限期丢弃 {grace_dropped} 条重放事件",
+                    flush=True,
+                )
+                grace_dropped = 0
             if conn is not None:
                 ev = conn.poll_key()
+                if ev is not None and in_grace:
+                    grace_dropped += 1
+                    ev = None
                 if ev is not None:
                     x, y, s = ev
                     if s == 1:  # 只处理按下
@@ -637,6 +660,20 @@ def run() -> None:
             # 3.5 轮询 arc 旋钮事件（巡航环：转动移焦点、按下切入）
             if arc is not None:
                 enc = arc.poll_enc()
+                if enc is not None and in_grace:
+                    grace_dropped += 1
+                    enc = None
+                # arc 按下防抖：机械抖动/拧动扭矩会在几十 ms 内连发 press
+                if (
+                    enc is not None
+                    and enc[0] == "key"
+                    and enc[2] == 1
+                ):
+                    now_p = time.monotonic()
+                    if now_p - last_arc_confirm < ARC_CONFIRM_DEBOUNCE_SEC:
+                        enc = None
+                    else:
+                        last_arc_confirm = now_p
                 if enc is not None:
                     kind, n, val = enc
                     if n == 0 and kind == "delta":

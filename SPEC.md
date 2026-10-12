@@ -566,12 +566,12 @@ monome 默认只显示「hook 触发的活跃会话」，但用户希望显示**
 - 新增会话：占位为 `THINKING`/progress=0（等待 hook 事件更新真实状态）。
 - 非 hook 任务（MCP `t*`）原样保留。
 - **空会话列表**（CDP 暂时不可用）：保留现有会话任务，不误删。
-- **CDP 状态纠偏**（v1.4/v1.5）：侧边栏是 WorkBuddy 自渲染的真实状态，可信度高于 hook 事件流（并发短进程，Stop/PostToolUse 会乱序，曾致「用户结束后任务永卡 WORKING」）。`list_conversations` 读 `running`（卡片有 `.wb-icon--spin` 旋转菊花）、`tag`（`.cb-agent-card__status-tag` 文字）与 `unread`（卡片头部 `[class*=_unreadDot_]` 未读小绿点）：
-  - **unread=True（未读小绿点）→ `DONE`（呼吸灯）**：WorkBuddy 自维护的「完成未读」标记（前端反编译确认：会话卡片在 hasUnread 时渲染 `<span class="_unreadDot_...">`），是「任务正常跑完」最可靠的信号（v1.5；此前依赖「已完成」文字标签，实测该标签从不出现，呼吸灯从未触发）；
+- **CDP 状态纠偏**（v1.4/v1.5）：侧边栏是 WorkBuddy 自渲染的真实状态，可信度高于 hook 事件流（并发短进程，Stop/PostToolUse 会乱序，曾致「用户结束后任务永卡 WORKING」）。`list_conversations` 读 `running`（卡片有 `.wb-icon--spin` 旋转菊花）、`tag`（`.cb-agent-card__status-tag` 文字）与 `unread`（卡片头部 `[class*=_unreadDot_]` 未读小绿点）：  - **unread=True（未读小绿点）→ `DONE`（呼吸灯）**：WorkBuddy 自维护的「完成未读」标记（前端反编译确认：会话卡片在 hasUnread 时渲染 `<span class="_unreadDot_...">`），是「任务正常跑完」最可靠的信号（v1.5；此前依赖「已完成」文字标签，实测该标签从不出现，呼吸灯从未触发）；
   - 任务 `DONE` 且 unread=False 且未运行 → 用户已查看，回 `QUEUED`（水波）；
   - tag 含「待确认」→ `BLOCKED`（慢闪）；
   - `running=False` 但状态是 `WORKING`/`THINKING` → 卡死，纠为 `QUEUED`（水波）；
   - `running=True` → 不动（等 hook 推进，避免抖动）；`ERROR` 不被纠偏。
+- **收起文件夹过滤**（v1.6）：空间文件夹收起时，会话项 DOM 节点仍保留（外层 `.collapsible-section-motion` 容器加 `_collapsed_` class 做高度动画）。`list_conversations` 用 `closest('[class*=_collapsed_]')` 排除收起文件夹内的会话——收起的会话从 grid 消失（merge 时自然落选），展开后下一周期回归。
 
 daemon 集成：
 
@@ -664,3 +664,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.3 | 2026-10-07 | **ERROR 渲染直接回到空闲水波**（取代 v1.2 的静态微光）：停止 = 回到待命，`_ANIMATION[ERROR]` 改为与 QUEUED 相同的 `("noise",1,4,1.1)`，`_STATUS_BRIGHT[ERROR]` 2→3；列仍在（可切会话/朗读/重新提问复活），无告警动画 |
 | 1.4 | 2026-10-12 | **DONE 呼吸灯 + CDP 状态纠偏**（3.5/11.5）：①DONE 从静态全亮改为 4 点同步正弦呼吸（4↔15，2.4s 周期，顺畅无顿挫）；②`list_conversations` 增读 `running`（`.wb-icon--spin` 旋转菊花）与 `tag`（`.cb-agent-card__status-tag`），session sync 纠偏：tag「已完成」→DONE、「待确认」→BLOCKED、running=False 但卡 WORKING/THINKING → QUEUED——根治「用户结束任务后 hook 乱序致永卡跑马灯」 |
 | 1.5 | 2026-10-12 | **DONE 检测换用未读小绿点**（11.5）：反编译 WorkBuddy 前端确认「已完成」文字标签实际从不渲染（呼吸灯从未触发的根因），真正的完成标记是卡片头部的 `_unreadDot_` 未读绿点；纠偏改为 unread→DONE、绿点消失→QUEUED，与 WorkBuddy 自身的已读/未读语义严格一致 |
+| 1.6 | 2026-10-12 | **收起文件夹的会话从 grid 消失**（11.5）：反编译确认收起时会话项 DOM 保留、仅外层容器加 `_collapsed_` class；`list_conversations` 过滤收起文件夹内的会话，收起的列随 5s 同步消失、展开回归 |

@@ -160,9 +160,16 @@ def build_list_js() -> str:
     其中 unread 是 WorkBuddy 自己维护的「完成未读」标记（前端反编译确认：
     会话卡片在 hasUnread 时渲染 <span class="_unreadDot_...">），是判定
     「任务正常跑完」最可靠的信号。
+
+    收起过滤（v1.6）：空间文件夹收起时，会话项 DOM 节点仍然保留（只是外层
+    .collapsible-section-motion 容器加 `_collapsed_` class 做高度动画），
+    不过滤的话收起的会话会一直挂在 grid 上。这里用 closest('[class*=_collapsed_]')
+    把收起文件夹里的会话项排除掉（反编译确认：collapsed class 加在内容容器上）。
     """
     return (
-        "(() => [...document.querySelectorAll('.conversation-item')].map(el => ({"
+        "(() => [...document.querySelectorAll('.conversation-item')]"
+        ".filter(el => !el.closest('[class*=_collapsed_]'))"
+        ".map(el => ({"
         f"id: el.getAttribute('{_ITEM_ID_ATTR}'),"
         "title: (el.innerText || '').replace(/\\s+/g,' ').trim().slice(0,60),"
         "selected: !!el.querySelector('.' + '_selected_1ufy3_20'),"

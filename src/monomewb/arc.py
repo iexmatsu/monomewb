@@ -12,7 +12,13 @@
 - ring 0 = 会话巡航环：grid 的 16 列映射为 16 段（每段 4 颗 LED），
   段动画复刻列状态（跑马灯/呼吸/慢闪/水波），亮游标 = 巡航焦点；
   转动旋钮 0 移动焦点，按下切入该会话（等价 grid 按列 select）。
-- ring 1~3 预留给滚轮/审批/子 agent 监视（后续迭代）。
+- ring 1 = 回答滚轮：转动滚动当前会话的对话视图（.cr-message-list），
+  按下跳到底部；环上亮窗 = 视口在全文中的位置与比例。
+- ring 2 = 审批选择器：屏幕上出现审批卡片
+  （.conversation-high-credit-approval__option）时点亮，转动在选项间移动
+  游标，按下点击确认；无审批时熄灭。
+- ring 3 = 子 agent 监视：焦点会话 transcript 里的子 agent（Agent/Task
+  工具调用配对）映射为 8 段，运行=追光、完成=呼吸、失败=慢闪。
 """
 from __future__ import annotations
 
@@ -135,6 +141,190 @@ class CruiseController:
         """外部同步焦点（如 grid 按键切会话后，巡航焦点跟随）。"""
         self.focus = col % COLS
         self._acc = 0
+
+
+# ---------- ring 1：回答滚轮 ----------
+
+# 滚动指示亮度
+_SCROLL_BASE = 1    # 整环底标
+_SCROLL_WINDOW = 12  # 视口亮窗
+
+
+class ScrollController:
+    """回答滚轮（旋钮 1）纯逻辑：转动累积成滚动步进，维护视口位置。
+
+    与巡航同为增量累积制。每次满 _STEP 产生一个滚动 tick（由调用方换算成
+    像素发给 CDP）。fraction/span 由 CDP 轮询校正（真实 scrollTop），
+    转动时本地先乐观更新（动画即时反馈，不等 CDP 往返）。
+    """
+
+    _STEP = 8  # 累积多少 delta 产生一个滚动 tick
+
+    def __init__(self) -> None:
+        self.fraction = 1.0     # 视口位置 0=顶 1=底（默认在底部，会话常态）
+        self.span = 0.1         # 视口占全文比例 0..1
+        self.viewport_px = 800  # 视口像素高（CDP 轮询校正；用于 tick→像素换算）
+        self._acc = 0
+
+    def apply_delta(self, delta: int) -> int:
+        """累积转动增量，返回本次产生的滚动 tick 数（正=向下/顺时针对应向下）。
+
+        arc 顺时针 = delta 为正；对话视图"顺时针向下滚"符合直觉。
+        """
+        self._acc += delta
+        ticks = 0
+        while self._acc >= self._STEP:
+            self._acc -= self._STEP
+            ticks += 1
+        while self._acc <= -self._STEP:
+            self._acc += self._STEP
+            ticks -= 1
+        if ticks:
+            # 乐观更新：一个 tick 约滚动半个视口（与 daemon 的像素换算一致）
+            step_frac = 0.5 * self.span
+            self.fraction = max(0.0, min(1.0, self.fraction + ticks * step_frac))
+        return ticks
+
+    def jump_bottom(self) -> None:
+        """按下跳到底部（本地立即到底，CDP 随后校正）。"""
+        self.fraction = 1.0
+        self._acc = 0
+
+    def sync(self, fraction: float, span: float) -> None:
+        """CDP 轮询校正真实滚动位置。"""
+        self.fraction = max(0.0, min(1.0, fraction))
+        self.span = max(0.02, min(1.0, span))
+
+
+def render_scroll_ring(fraction: float, span: float, t: float) -> list[int]:
+    """渲染滚轮环（ring 1）：亮窗 = 视口位置与大小。
+
+    亮窗宽度 ∝ span（视口/全文），位置 ∝ fraction；亮度带缓慢呼吸，
+    提示"这个环是活的"。
+    """
+    ring = [_SCROLL_BASE] * RING_LEDS
+    width = max(4, round(span * RING_LEDS))
+    # fraction 是视口中心位置
+    center = fraction * (RING_LEDS - 1)
+    start = round(center - width / 2)
+    breath = 0.75 + 0.25 * math.sin(2.0 * math.pi * t / 2.0)
+    level = max(1, round(_SCROLL_WINDOW * breath))
+    for k in range(width):
+        ring[(start + k) % RING_LEDS] = level
+    return ring
+
+
+# ---------- ring 2：审批选择器 ----------
+
+_APPROVAL_OPT_DIM = 3    # 未选中选项段
+_APPROVAL_SEL_HI = 15    # 选中选项段峰值
+
+
+class ApprovalController:
+    """审批选择器（旋钮 2）纯逻辑：选项列表 + 游标。
+
+    options 由 CDP 轮询填入（屏幕上审批卡片的选项文字列表）；
+    转动移动游标（环绕），按下确认（由调用方发 CDP 点击）。
+    """
+
+    def __init__(self) -> None:
+        self.options: list[str] = []
+        self.sel = 0
+        self._acc = 0
+
+    _STEP = 8
+
+    @property
+    def active(self) -> bool:
+        return bool(self.options)
+
+    def set_options(self, options: list[str]) -> None:
+        """CDP 轮询更新选项列表；数量变化时游标收进范围内。"""
+        self.options = list(options)
+        if not self.options:
+            self.sel = 0
+            self._acc = 0
+        else:
+            self.sel %= len(self.options)
+
+    def apply_delta(self, delta: int) -> int:
+        """累积转动增量移动游标，返回新游标（无选项时恒 0）。"""
+        if not self.options:
+            return 0
+        self._acc += delta
+        while self._acc >= self._STEP:
+            self._acc -= self._STEP
+            self.sel = (self.sel + 1) % len(self.options)
+        while self._acc <= -self._STEP:
+            self._acc += self._STEP
+            self.sel = (self.sel - 1) % len(self.options)
+        return self.sel
+
+    def confirm(self) -> int | None:
+        """按下确认，返回被选选项下标；无选项返回 None。"""
+        if not self.options:
+            return None
+        return self.sel
+
+    def clear(self) -> None:
+        """确认后乐观清空（CDP 轮询会按真实状态再填）。"""
+        self.options = []
+        self.sel = 0
+        self._acc = 0
+
+
+def render_approval_ring(option_count: int, sel: int, t: float) -> list[int]:
+    """渲染审批环（ring 2）：N 个选项均分圆环，选中段呼吸高亮。
+
+    option_count=0（无审批）整环熄灭。
+    """
+    ring = [0] * RING_LEDS
+    if option_count <= 0:
+        return ring
+    seg = RING_LEDS / option_count
+    breath = (math.sin(2.0 * math.pi * t / 1.2) + 1.0) / 2.0
+    sel_level = round(9 + (_APPROVAL_SEL_HI - 9) * breath)
+    for i in range(option_count):
+        start = round(i * seg)
+        end = round((i + 1) * seg)
+        level = sel_level if i == sel else _APPROVAL_OPT_DIM
+        for k in range(start, end):
+            ring[k % RING_LEDS] = level
+    return ring
+
+
+# ---------- ring 3：子 agent 监视 ----------
+
+_SUBAGENT_SEGS = 8                 # 最多显示 8 个子 agent
+_SUBAGENT_SEG_LEDS = RING_LEDS // _SUBAGENT_SEGS  # 每段 8 颗
+
+
+def render_subagent_ring(statuses: list[str], t: float) -> list[int]:
+    """渲染子 agent 监视环（ring 3）。
+
+    statuses: "running" / "done" / "error" 列表（旧→新），最多取最后 8 个，
+    每个占一段（8 颗 LED）：running=追光（6-12）、done=呼吸（4-10）、
+    error=慢闪（0-12，1Hz）；空段与空列表熄灭。
+    """
+    ring = [0] * RING_LEDS
+    shown = statuses[-_SUBAGENT_SEGS:]
+    for seg_idx, status in enumerate(shown):
+        start = seg_idx * _SUBAGENT_SEG_LEDS
+        if status == "running":
+            # 追光：亮点沿段流动（与巡航 WORKING 语义一致）
+            phase = (t * 1.5 - seg_idx * 0.13) % 1.0
+            v = max(0.0, math.sin(2.0 * math.pi * phase))
+            level = 6 + round(6 * v)
+        elif status == "done":
+            v = (math.sin(2.0 * math.pi * t / 2.4) + 1.0) / 2.0
+            level = 4 + round(6 * v)
+        elif status == "error":
+            level = 12 if (t % 1.0) < 0.5 else 0
+        else:
+            continue
+        for k in range(_SUBAGENT_SEG_LEDS):
+            ring[start + k] = level
+    return ring
 
 
 class ArcConnection:

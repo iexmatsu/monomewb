@@ -4,6 +4,8 @@ from __future__ import annotations
 from monomewb.arc import (
     COLS, RING_LEDS, SEG_LEDS, FOCUS_BRIGHT,
     CruiseController, render_cruise_ring, segment_brightness,
+    ScrollController, ApprovalController,
+    render_scroll_ring, render_approval_ring, render_subagent_ring,
 )
 from monomewb.model import TaskState
 
@@ -80,3 +82,110 @@ def test_cruise_controller_confirm_and_sync():
     # sync 后累积清零：残量不再影响
     c.apply_delta(7)
     assert c.focus == 7
+
+
+# ---------- ring 1：回答滚轮 ----------
+
+def test_scroll_controller_ticks_and_clamp():
+    s = ScrollController()
+    s.sync(1.0, 0.2)  # 在底部，视口占 20%
+    # 不满阈值无 tick
+    assert s.apply_delta(3) == 0
+    assert s.apply_delta(5) == 1  # 累积满 8 → 1 tick 向下
+    # 在底部继续向下被钳到 1.0
+    assert s.fraction == 1.0
+    # 反向滚动：fraction 减小（一个 tick ≈ 半个视口 = 0.1）
+    assert s.apply_delta(-8) == -1
+    assert abs(s.fraction - 0.9) < 1e-9
+    # 一直向上滚会被钳到 0
+    for _ in range(20):
+        s.apply_delta(-8)
+    assert s.fraction == 0.0
+
+
+def test_scroll_controller_jump_bottom_and_sync():
+    s = ScrollController()
+    s.sync(0.3, 0.5)
+    s.jump_bottom()
+    assert s.fraction == 1.0
+    s.apply_delta(7)              # jump 清零残量后重新累积
+    assert s.apply_delta(1) == 1  # 满 8 → 1 tick（底部钳住 fraction=1.0）
+    s.sync(2.0, 0.0)  # 越界输入被钳
+    assert s.fraction == 1.0
+    assert s.span >= 0.02
+
+
+def test_render_scroll_ring_shape_and_window():
+    ring = render_scroll_ring(1.0, 0.2, t=0.5)
+    assert len(ring) == RING_LEDS
+    assert all(0 <= v <= 15 for v in ring)
+    # 亮窗存在（有高于底标的 LED）
+    assert max(ring) > 1
+    # span=1（全文一屏）→ 几乎整环亮
+    full = render_scroll_ring(0.5, 1.0, t=0.5)
+    assert sum(1 for v in full if v > 1) >= RING_LEDS - 2
+
+
+# ---------- ring 2：审批选择器 ----------
+
+def test_approval_controller_lifecycle():
+    a = ApprovalController()
+    assert not a.active
+    assert a.confirm() is None
+    assert a.apply_delta(16) == 0  # 无选项时游标恒 0
+
+    a.set_options(["允许", "本次会话始终允许", "拒绝"])
+    assert a.active
+    # 不满阈值不动
+    assert a.apply_delta(7) == 0
+    assert a.apply_delta(1) == 1  # 满 8 → 下一项
+    assert a.apply_delta(8) == 2
+    assert a.apply_delta(8) == 0  # 环绕
+    assert a.apply_delta(-8) == 2  # 反向环绕
+    assert a.confirm() == 2
+
+    # 选项数量变化时游标收回范围
+    a.set_options(["允许", "拒绝"])
+    assert a.sel == 0
+    # 清空
+    a.set_options([])
+    assert not a.active
+    assert a.confirm() is None
+
+
+def test_render_approval_ring():
+    # 无审批 → 整环熄灭
+    assert render_approval_ring(0, 0, t=0.3) == [0] * RING_LEDS
+    ring = render_approval_ring(3, 1, t=0.3)
+    assert len(ring) == RING_LEDS
+    assert all(0 <= v <= 15 for v in ring)
+    seg = RING_LEDS // 3
+    # 选中段比未选段亮
+    sel_avg = sum(ring[seg:2 * seg]) / seg
+    dim_avg = sum(ring[2 * seg:3 * seg]) / seg
+    assert sel_avg > dim_avg
+
+
+# ---------- ring 3：子 agent 监视 ----------
+
+def test_render_subagent_ring():
+    assert render_subagent_ring([], t=0.5) == [0] * RING_LEDS
+    ring = render_subagent_ring(["running", "done", "error"], t=0.25)
+    assert len(ring) == RING_LEDS
+    assert all(0 <= v <= 15 for v in ring)
+    seg = RING_LEDS // 8
+    # running 段（追光）与 done 段（呼吸）有亮度
+    assert max(ring[0:seg]) >= 6
+    assert max(ring[seg:2 * seg]) >= 4
+    # t=0.25 时 error 段在慢闪的亮半周期
+    assert max(ring[2 * seg:3 * seg]) == 12
+    # 未用段熄灭
+    assert ring[3 * seg:] == [0] * (RING_LEDS - 3 * seg)
+    # error 段在暗半周期熄灭
+    dark = render_subagent_ring(["error"], t=0.75)
+    assert dark[0:seg] == [0] * seg
+
+
+def test_render_subagent_ring_caps_at_eight():
+    ring = render_subagent_ring(["done"] * 12, t=0.6)
+    assert len(ring) == RING_LEDS  # 只取最后 8 个，整环画满不越界

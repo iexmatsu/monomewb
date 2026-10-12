@@ -352,6 +352,132 @@ def build_archive_js(session_id: str) -> str:
     )
 
 
+# ---------- arc ring 1/2：滚动与审批（v1.8）----------
+
+# 对话视图滚动容器（实测于 WorkBuddy 5.7.x：sh 36900 / ch 849 的唯一大滚动区）
+_SCROLL_SEL = ".cr-message-list"
+# 会话内审批卡片选项（另有一种浮层变体 high-credit-approval-floating）
+_APPROVAL_OPT_SEL = (
+    ".conversation-high-credit-approval__option, "
+    ".high-credit-approval-floating__option"
+)
+
+
+def build_scroll_js(dy: float) -> str:
+    """生成滚动对话视图的 JS（dy>0 向下）。返回滚动后的 {st, sh, ch} 或 null。"""
+    return (
+        "(() => {"
+        f"const el = document.querySelector('{_SCROLL_SEL}');"
+        "if (!el) return null;"
+        f"el.scrollTop += ({float(dy)});"
+        "return {st: el.scrollTop, sh: el.scrollHeight, ch: el.clientHeight};"
+        "})()"
+    )
+
+
+def build_scroll_bottom_js() -> str:
+    """生成跳到对话底部的 JS。返回滚动后的 {st, sh, ch} 或 null。"""
+    return (
+        "(() => {"
+        f"const el = document.querySelector('{_SCROLL_SEL}');"
+        "if (!el) return null;"
+        "el.scrollTop = el.scrollHeight;"
+        "return {st: el.scrollTop, sh: el.scrollHeight, ch: el.clientHeight};"
+        "})()"
+    )
+
+
+def build_view_state_js() -> str:
+    """生成读取「当前视图状态」的 JS（arc ring 1/2 的慢速轮询源）。
+
+    返回 {scroll: {st, sh, ch} | null, approval: [选项文字...]}：
+    - scroll：对话滚动容器位置（无容器/当前在新建页签时为 null）。
+    - approval：屏幕上审批卡片的选项文字列表（无卡片为空数组）。
+      选项是 .conversation-high-credit-approval__option（含浮层变体），
+      文案取自 __option-text（如 允许/本次会话始终允许/拒绝）。
+    """
+    return (
+        "(() => {"
+        f"const el = document.querySelector('{_SCROLL_SEL}');"
+        "const scroll = el ? {st: el.scrollTop, sh: el.scrollHeight, ch: el.clientHeight} : null;"
+        f"const opts = [...document.querySelectorAll('{_APPROVAL_OPT_SEL}')]"
+        ".map(o => {"
+        "  const t = o.querySelector('[class*=__option-text]');"
+        "  return ((t ? t.innerText : o.innerText) || '').trim();"
+        "}).filter(s => s);"
+        "return {scroll, approval: opts};"
+        "})()"
+    )
+
+
+def build_approval_click_js(index: int) -> str:
+    """生成点击审批卡片第 index 个选项的 JS。
+
+    返回 'clicked:<选项文字>' / 'no_card'（卡片已消失）/ 'bad_index'。
+    """
+    return (
+        "(() => {"
+        f"const opts = [...document.querySelectorAll('{_APPROVAL_OPT_SEL}')];"
+        "if (!opts.length) return 'no_card';"
+        f"const o = opts[{int(index)}];"
+        "if (!o) return 'bad_index';"
+        "const t = o.querySelector('[class*=__option-text]');"
+        "const label = ((t ? t.innerText : o.innerText) || '').trim();"
+        "o.click();"
+        "return 'clicked:' + label;"
+        "})()"
+    )
+
+
+def scroll_chat(dy: float) -> dict | None:
+    """滚动对话视图 dy 像素（正=向下）。返回 {st, sh, ch} 或 None。CDP 不可用抛 CdpError。"""
+    ws = _connect()
+    try:
+        return _eval(ws, build_scroll_js(dy))
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def scroll_chat_bottom() -> dict | None:
+    """对话视图跳到底部。返回 {st, sh, ch} 或 None。CDP 不可用抛 CdpError。"""
+    ws = _connect()
+    try:
+        return _eval(ws, build_scroll_bottom_js())
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def read_view_state() -> dict:
+    """读取当前视图状态（滚动位置 + 审批选项）。CDP 不可用抛 CdpError。"""
+    ws = _connect()
+    try:
+        return _eval(ws, build_view_state_js()) or {}
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def click_approval(index: int) -> str:
+    """点击审批卡片第 index 个选项。返回 'clicked:<文字>' / 'no_card' / 'bad_index'。"""
+    ws = _connect()
+    try:
+        result = _eval(ws, build_approval_click_js(index))
+    finally:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(result)
+
+
 # ---------- IO 封装（供 daemon 调用）----------
 
 def switch_to(session_id: str) -> bool:

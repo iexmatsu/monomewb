@@ -662,10 +662,50 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 - grid 按列 select 时巡航焦点跟随（`CruiseController.sync_focus`）。
 - 巡航数据来源 = daemon 已有的 `store.tasks`（无需额外 CDP）；按下才走 CDP（后台 worker）。
 
-### 14.4 后续迭代（未实现）
+### 14.4 回答滚轮（ring 1，v1.8）
 
-- ring 1 = 回答滚轮（转动滚对话、按下跳底部）；ring 2 = 审批选择器；
-  ring 3 = 选中会话的子 agent 监视（transcript 里 Agent function_call 配对追踪）。
+- 转动旋钮 1 滚动**当前显示**的对话视图（容器 `.cr-message-list`，实测唯一大滚动区）；
+  顺时针 = 向下。增量累积制（满 8 delta = 1 tick），1 tick ≈ 半个视口（`viewport_px`，
+  由轮询校正）。
+- 按下旋钮 1 = 跳到对话底部（`scrollTop = scrollHeight`）。
+- 环渲染：亮窗 = 视口位置与比例（宽度 ∝ ch/sh，位置 ∝ st/(sh-ch)），亮度带 2s 呼吸；
+  转动时本地乐观更新 fraction，2s 轮询（`read_view_state`）校正真实值。
+- 滚动/跳底都走 cdp-worker；队列积压时滚动 tick 合并丢弃（宁可少滚不可堵）。
+
+### 14.5 审批选择器（ring 2，v1.8）
+
+- 屏幕上出现审批卡片时点亮点：选项是 `.conversation-high-credit-approval__option`
+  （含浮层变体 `.high-credit-approval-floating__option`），文案取自 `__option-text`
+  （如 允许 / 本次会话始终允许 / 拒绝，i18n key `tool.approval.*`）。
+- 转动在选项间移动游标（环绕）；按下 = CDP 点击被选选项。确认后乐观清空，
+  2s 轮询按真实 DOM 再填；CDP 熔断时不清空（避免误灭）。
+- 环渲染：N 个选项均分 64 LED，选中段 9↔15 呼吸高亮，未选段常亮 3；无审批整环灭。
+- 作用域 = **当前屏幕**的审批卡片（卡片只渲染在打开的会话里），不跨会话。
+
+### 14.6 子 agent 监视环（ring 3，v1.8）
+
+- 数据源 = 巡航**焦点会话**的 transcript（`~/.workbuddy/projects/<dir>/<sid>.jsonl`，
+  与 tts 同文件，本地读取不走 CDP）。
+- 解析（`subagents.parse_subagents`，纯函数）：Agent/Task 工具调用按 call_id 配对——
+  Responses 风格 `function_call`/`function_call_output` + 兼容 Anthropic 风格
+  `tool_use`/`tool_result`；未配对 = running，输出含 error/failed/失败 = error。
+- 环渲染：最近 8 个子 agent 各一段（8 LED）：running=追光（6-12）、done=呼吸（4-10，
+  2.4s）、error=慢闪（0-12，1Hz）；空段灭。焦点空列/非会话任务整环灭。
+- 调试入口：`python -m monomewb.subagents <session_id>` 打印解析结果（真机验证用）。
+
+### 14.7 视图状态轮询（v1.8）
+
+- daemon 每 2s（`MONOMEWB_VIEW_SYNC_INTERVAL`）在 cdp-worker 里执行
+  `refresh_view_state`：一次 CDP `read_view_state`（滚动位置 + 审批选项）
+  + 焦点会话 transcript 子 agent 解析。主循环保持零同步 IO（7.5 约束不变）。
+- arc 未连接时该轮询整体跳过。
+
+### 14.8 LED 颜色说明（硬件限制）
+
+- arc（含 G 版）灯珠是**单色白光 LED**，serialosc/libmonome 协议只有亮度
+  0-15（`/ring/map`），**没有颜色通道**，软件无法改成暖黄色。
+- 老款 grid 的暖黄色来自灯珠硬件批次差异（2015 版暖白、2018 后换料偏冷白），
+  同样是硬件决定。想要暖黄只能物理方案（如在环上贴暖色滤光片/CTO 膜）。
 
 ## 9. 变更记录
 
@@ -696,3 +736,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.5 | 2026-10-12 | **DONE 检测换用未读小绿点**（11.5）：反编译 WorkBuddy 前端确认「已完成」文字标签实际从不渲染（呼吸灯从未触发的根因），真正的完成标记是卡片头部的 `_unreadDot_` 未读绿点；纠偏改为 unread→DONE、绿点消失→QUEUED，与 WorkBuddy 自身的已读/未读语义严格一致 |
 | 1.6 | 2026-10-12 | **收起文件夹的会话从 grid 消失**（11.5）：反编译确认收起时会话项 DOM 保留、仅外层容器加 `_collapsed_` class；`list_conversations` 过滤收起文件夹内的会话，收起的列随 5s 同步消失、展开回归 |
 | 1.7 | 2026-10-12 | **monome arc 集成：会话巡航环**（第 14 章）：ring 0 映射 16 列状态（段动画复刻列状态语义），转动旋钮移动亮游标、按下切入会话（空列=新建）；设备枚举按 dev_type 区分 grid/arc（防错连）；arc 为可选设备，未插入静默跳过；真机冒烟通过（M0152775 monome arc G） |
+| 1.8 | 2026-10-12 | **arc ring 1/2/3 全量交付**（14.4-14.8）：①ring 1 回答滚轮——转动滚 `.cr-message-list`（1 tick≈半视口）、按下跳底，亮窗=视口位置/比例（乐观更新+2s 轮询校正，滚动真机实测通过）；②ring 2 审批选择器——`.conversation-high-credit-approval__option` 选项均分圆环、转动移游标、按下 CDP 点击（i18n 文案确认：允许/本次会话始终允许/拒绝）；③ring 3 子 agent 监视——焦点会话 transcript 的 Agent/Task function_call 配对（`subagents.py`，最近 8 个分段：追光/呼吸/慢闪）；④14.7 视图状态轮询（2s，cdp-worker，主循环零 IO）；⑤14.8 确认 arc 灯珠单色白光、协议无颜色通道，暖黄不可软件实现 |

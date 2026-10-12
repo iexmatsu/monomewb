@@ -27,13 +27,19 @@ from .grid import GridState
 from .keys import KeyEvent, InteractionMapper, to_cols
 from .state import StateFile, StateStore
 from .interactive import MonomeConnection
-from .arc import ArcConnection, CruiseController, render_cruise_ring
+from .arc import (
+    ArcConnection, CruiseController, render_cruise_ring,
+    ScrollController, ApprovalController,
+    render_scroll_ring, render_approval_ring, render_subagent_ring,
+)
 from .session_switch import (
     switch_to, new_conversation, extract_session_id, CdpError,
     stop_current, voice_input, send_message,
     voice_input_new, send_message_new,
+    scroll_chat, scroll_chat_bottom, read_view_state, click_approval,
 )
 from .session_sync import sync_from_cdp
+from .subagents import get_subagent_statuses
 from .tts import speak, stop, is_speaking, get_latest_answer
 
 STATE_PATH = os.environ.get(
@@ -47,6 +53,8 @@ POLL_INTERVAL = float(os.environ.get("MONOMEWB_POLL_INTERVAL", "0.1"))
 FPS = float(os.environ.get("MONOMEWB_FPS", "30"))
 # CDP 会话同步间隔（秒）：太低频看不到新会话，太高频增加 CDP 开销
 SESSION_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_SESSION_SYNC_INTERVAL", "5.0"))
+# arc ring 1/2/3 视图状态轮询间隔（秒）：滚动位置/审批卡片/子 agent
+VIEW_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_VIEW_SYNC_INTERVAL", "2.0"))
 
 # 日志文件路径：daemon 自己接管 stdout 写文件，不依赖外部重定向。
 # 这样无论前台/后台/脱离式启动，日志句柄都由 daemon 进程持有，稳定不失效。
@@ -373,10 +381,14 @@ def run() -> None:
     except Exception as e:  # noqa: BLE001 - 设备缺失不应终止 daemon
         print(f"[daemon] 未发现设备，进入仅轮询模式: {e}", flush=True)
 
-    # monome arc（可选设备）：ring 0 = 会话巡航环（转动选会话、按下切入）。
+    # monome arc（可选设备）：ring 0 = 会话巡航环（转动选会话、按下切入）、
+    # ring 1 = 回答滚轮、ring 2 = 审批选择器、ring 3 = 子 agent 监视。
     # 没有插 arc 时静默跳过，不影响 grid 主链路。
     arc: ArcConnection | None = None
     cruise = CruiseController()
+    scroller = ScrollController()
+    approval = ApprovalController()
+    subagent_statuses: list[str] = []  # ring 3：焦点会话的子 agent 状态（worker 线程填）
     try:
         arc = ArcConnection()
         arc.connect()
@@ -412,17 +424,22 @@ def run() -> None:
             except Exception as e:  # noqa: BLE001 - 发送失败不崩溃（如设备拔除）
                 print(f"[daemon] 发送帧失败（忽略，继续轮询）: {e}", flush=True)
         if arc is not None:
-            # 巡航环：16 列状态映射到 16 段，亮游标 = 巡航焦点
+            # ring 0 巡航环：16 列状态映射到 16 段，亮游标 = 巡航焦点
+            # ring 1 滚轮：亮窗 = 视口位置；ring 2 审批：选项游标；
+            # ring 3 子 agent 监视：焦点会话的子 agent 状态段
             try:
+                rt = t if t is not None else time.monotonic()
                 col_states = [
                     c.state if c is not None else None for c in to_cols(store.tasks)
                 ]
+                arc.send_ring(0, render_cruise_ring(col_states, cruise.focus, rt))
                 arc.send_ring(
-                    0, render_cruise_ring(
-                        col_states, cruise.focus,
-                        t if t is not None else time.monotonic(),
-                    )
+                    1, render_scroll_ring(scroller.fraction, scroller.span, rt)
                 )
+                arc.send_ring(
+                    2, render_approval_ring(len(approval.options), approval.sel, rt)
+                )
+                arc.send_ring(3, render_subagent_ring(subagent_statuses, rt))
             except Exception:  # noqa: BLE001 - arc 发送失败不崩溃（如拔除）
                 pass
 
@@ -443,12 +460,45 @@ def run() -> None:
                 flush=True,
             )
 
+    def refresh_view_state() -> None:
+        """arc ring 1/2/3 的慢速校正源：滚动位置 + 审批卡片 + 子 agent（v1.8）。
+
+        - ring 1：.cr-message-list 的真实 scrollTop → 校正 scroller 的
+          fraction/span（转动时是本地乐观值，这里纠偏）。
+        - ring 2：屏幕上的审批卡片选项列表 → approval.set_options。
+        - ring 3：巡航焦点会话 transcript 的子 agent 配对状态（本地文件，
+          不走 CDP；同一个后台 job 里做，保持主循环零 IO）。
+        """
+        try:
+            vs = read_view_state()
+        except CdpError:
+            vs = None  # CDP 挂了：不碰 scroller/approval（避免误清空），ring 3 照读
+        if vs is not None:
+            scroll = vs.get("scroll")
+            if scroll:
+                sh, ch, st = scroll["sh"], scroll["ch"], scroll["st"]
+                rng = max(1.0, sh - ch)
+                scroller.sync(st / rng, ch / max(1.0, sh))
+                scroller.viewport_px = ch
+            approval.set_options(vs.get("approval") or [])
+
+        # ring 3：巡航焦点列 → 会话 → transcript 子 agent 状态
+        sid = None
+        cols = to_cols(store.tasks)
+        if 0 <= cruise.focus < len(cols):
+            task = cols[cruise.focus]
+            if task is not None:
+                sid = extract_session_id(task.id)
+        statuses = get_subagent_statuses(sid) if sid else []
+        subagent_statuses[:] = statuses
+
     print(f"[daemon] 状态文件: {STATE_PATH}", flush=True)
     print("[daemon] 运行中，Ctrl+C 退出。", flush=True)
 
     frame_interval = 1.0 / FPS
     last_log_n = None
     last_sync = 0.0
+    last_view_sync = 0.0
     last_states: dict[str, TaskState] = {}  # 任务状态快照，检测 working→queued
 
     try:
@@ -471,6 +521,13 @@ def run() -> None:
                 last_sync = frame_start
                 if cdp_q.qsize() < 2:
                     submit_cdp("session-sync", refresh_sessions)
+
+            # 1.6 arc 视图状态轮询（ring 1/2/3 的校正源）：滚动位置/审批卡片/子 agent。
+            # 同样走后台 worker；队列有积压时跳过本轮。
+            if arc is not None and frame_start - last_view_sync >= VIEW_SYNC_INTERVAL:
+                last_view_sync = frame_start
+                if cdp_q.qsize() < 3:
+                    submit_cdp("view-sync", refresh_view_state)
 
             # 2. 按帧率渲染（含动画）并推送
             render_and_send(frame_start)
@@ -605,6 +662,50 @@ def run() -> None:
                                     flush=True,
                                 )
                             submit_cdp("select", job)
+                    elif n == 1 and kind == "delta":
+                        # ring 1 回答滚轮：满阈值产生滚动 tick → CDP 滚动对话视图。
+                        # 队列有积压时合并丢弃（转动很快时不必每 tick 都滚）。
+                        ticks = scroller.apply_delta(val)
+                        if ticks and cdp_q.qsize() < 4:
+                            dy = ticks * 0.5 * scroller.viewport_px
+
+                            def job(dy=dy):
+                                r = scroll_chat(dy)
+                                if r:
+                                    rng = max(1.0, r["sh"] - r["ch"])
+                                    scroller.sync(r["st"] / rng, r["ch"] / max(1.0, r["sh"]))
+                            submit_cdp("scroll", job)
+                    elif n == 1 and kind == "key" and val == 1:
+                        # ring 1 按下：跳到对话底部
+                        scroller.jump_bottom()
+
+                        def job():
+                            r = scroll_chat_bottom()
+                            if r:
+                                rng = max(1.0, r["sh"] - r["ch"])
+                                scroller.sync(r["st"] / rng, r["ch"] / max(1.0, r["sh"]))
+                        submit_cdp("scroll-bottom", job)
+                    elif n == 2 and kind == "delta":
+                        # ring 2 审批选择器：转动移动选项游标（有审批时才响应）
+                        approval.apply_delta(val)
+                    elif n == 2 and kind == "key" and val == 1:
+                        # ring 2 按下：点击被选审批选项
+                        sel = approval.confirm()
+                        if sel is not None:
+                            print(
+                                f"[daemon] [arc approve] 选项 {sel} "
+                                f"({approval.options[sel]})",
+                                flush=True,
+                            )
+
+                            def job(sel=sel):
+                                try:
+                                    r = click_approval(sel)
+                                    print(f"[daemon] [arc approve] -> {r}", flush=True)
+                                except CdpError as e:
+                                    print(f"[daemon] [arc approve] 失败: {e}", flush=True)
+                            submit_cdp("approve", job)
+                            approval.clear()  # 乐观清空，轮询再按真实状态填
 
             # 4. 自适应 sleep：补足到目标帧间隔（避免固定 sleep 导致帧率漂移）
             elapsed = time.monotonic() - frame_start

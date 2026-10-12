@@ -41,20 +41,34 @@ class MonomeConnection:
         self._sock.bind(("127.0.0.1", 0))
         self.listen_port = self._sock.getsockname()[1]
 
-        # 2. 用同一个 socket 发 /serialosc/list，声明回复端口 = 本监听端口
-        self._sock.settimeout(2.0)
+        # 2. 用同一个 socket 发 /serialosc/list，声明回复端口 = 本监听端口。
+        # 每个设备一条回复：grid + arc 同时插着时会收到多条，
+        # 必须按 dev_type 挑 grid（排除 "arc"），否则可能错连到旋钮上。
+        self._sock.settimeout(1.0)
         msg = osc_message_builder.OscMessageBuilder("/serialosc/list")
         msg.add_arg("127.0.0.1")
         msg.add_arg(self.listen_port)
         self._sock.sendto(msg.build().dgram, ("127.0.0.1", SERVER_PORT))
-        try:
-            resp, _ = self._sock.recvfrom(65536)
-        except socket.timeout:
-            raise RuntimeError("未发现 monome 设备（serialosc 是否运行？）")
-        m = osc_message.OscMessage(resp)
-        self.dev_id, self.dev_type, self.dev_port = (
-            str(m.params[0]), str(m.params[1]), int(m.params[2])
-        )
+        import time as _time
+        devices: list[tuple[str, str, int]] = []
+        deadline = _time.time() + 1.0
+        while _time.time() < deadline:
+            try:
+                resp, _ = self._sock.recvfrom(65536)
+            except socket.timeout:
+                break
+            try:
+                m = osc_message.OscMessage(resp)
+            except Exception:  # noqa: BLE001
+                continue
+            if len(m.params) >= 3:
+                devices.append(
+                    (str(m.params[0]), str(m.params[1]), int(m.params[2]))
+                )
+        grid = next((d for d in devices if "arc" not in d[1].lower()), None)
+        if grid is None:
+            raise RuntimeError("未发现 monome grid（serialosc 是否运行？）")
+        self.dev_id, self.dev_type, self.dev_port = grid
 
         # 3. 设置按键目标端口为本进程监听端口，然后恢复极短超时（近非阻塞）轮询。
         # 超时须远小于一帧，否则 poll_key 的 recvfrom 会阻塞动画渲染循环。

@@ -27,6 +27,7 @@ from .grid import GridState
 from .keys import KeyEvent, InteractionMapper, to_cols
 from .state import StateFile, StateStore
 from .interactive import MonomeConnection
+from .arc import ArcConnection, CruiseController, render_cruise_ring
 from .session_switch import (
     switch_to, new_conversation, extract_session_id, CdpError,
     stop_current, voice_input, send_message,
@@ -372,6 +373,25 @@ def run() -> None:
     except Exception as e:  # noqa: BLE001 - 设备缺失不应终止 daemon
         print(f"[daemon] 未发现设备，进入仅轮询模式: {e}", flush=True)
 
+    # monome arc（可选设备）：ring 0 = 会话巡航环（转动选会话、按下切入）。
+    # 没有插 arc 时静默跳过，不影响 grid 主链路。
+    arc: ArcConnection | None = None
+    cruise = CruiseController()
+    try:
+        arc = ArcConnection()
+        arc.connect()
+        arc.clear()
+        while arc.poll_enc() is not None:  # 丢弃积压旋钮事件
+            pass
+        print(
+            f"[daemon] arc 已连接: {arc.dev_id} {arc.dev_type} "
+            f"dev_port={arc.dev_port}",
+            flush=True,
+        )
+    except Exception as e:  # noqa: BLE001 - arc 是可选设备
+        arc = None
+        print(f"[daemon] 未发现 arc（可选，跳过巡航环）: {e}", flush=True)
+
     # 连接后清空 serialosc 积压的旧按键事件（这些是上一个 daemon 期间按的键，
     # 会转发给新注册的端口，若不清空会在启动时重放、污染状态）
     if conn is not None:
@@ -391,6 +411,20 @@ def run() -> None:
                 conn.send_frame(grid.levels)
             except Exception as e:  # noqa: BLE001 - 发送失败不崩溃（如设备拔除）
                 print(f"[daemon] 发送帧失败（忽略，继续轮询）: {e}", flush=True)
+        if arc is not None:
+            # 巡航环：16 列状态映射到 16 段，亮游标 = 巡航焦点
+            try:
+                col_states = [
+                    c.state if c is not None else None for c in to_cols(store.tasks)
+                ]
+                arc.send_ring(
+                    0, render_cruise_ring(
+                        col_states, cruise.focus,
+                        t if t is not None else time.monotonic(),
+                    )
+                )
+            except Exception:  # noqa: BLE001 - arc 发送失败不崩溃（如拔除）
+                pass
 
     def refresh_sessions() -> None:
         """从 CDP 读全部会话并合并进状态文件（显示所有会话）。
@@ -477,6 +511,7 @@ def run() -> None:
                             continue
                         if action == "select":
                             # 切换会话：不改任务状态，不回写状态文件（CDP → 后台 worker）
+                            cruise.sync_focus(x)  # 巡航焦点跟随 grid 选择
                             def job(task=task, x=x):
                                 ok, msg = handle_select(task)
                                 print(
@@ -536,6 +571,41 @@ def run() -> None:
                                 flush=True,
                             )
 
+            # 3.5 轮询 arc 旋钮事件（巡航环：转动移焦点、按下切入）
+            if arc is not None:
+                enc = arc.poll_enc()
+                if enc is not None:
+                    kind, n, val = enc
+                    if n == 0 and kind == "delta":
+                        cruise.apply_delta(val)
+                    elif n == 0 and kind == "key" and val == 1:
+                        # 按下确认：焦点列有任务→切会话；空列→新建
+                        col = cruise.confirm()
+                        cols = to_cols(store.tasks)
+                        task = cols[col]
+                        print(
+                            f"[daemon] [arc] 巡航确认 列 {col} "
+                            f"({task.label if task else '空列'})",
+                            flush=True,
+                        )
+                        if task is None:
+                            def job(col=col):
+                                ok, msg = handle_new()
+                                print(
+                                    f"[daemon] [arc new] 列 {col} -> {msg}",
+                                    flush=True,
+                                )
+                            submit_cdp("new", job)
+                        else:
+                            def job(task=task, col=col):
+                                ok, msg = handle_select(task)
+                                print(
+                                    f"[daemon] [arc select] 列 {col} "
+                                    f"({task.label}) -> {msg}",
+                                    flush=True,
+                                )
+                            submit_cdp("select", job)
+
             # 4. 自适应 sleep：补足到目标帧间隔（避免固定 sleep 导致帧率漂移）
             elapsed = time.monotonic() - frame_start
             remaining = frame_interval - elapsed
@@ -544,6 +614,12 @@ def run() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if arc is not None:
+            try:
+                arc.clear()
+            except Exception:  # noqa: BLE001
+                pass
+            arc.close()
         if conn is not None:
             try:
                 grid.render([])

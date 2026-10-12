@@ -637,6 +637,36 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 - 非 hook 任务（MCP `t*`）无 session_id → 返回（"非会话任务"）。
 - `speak` 是异步的（子进程），主循环直接调用，无需后台线程。
 
+## 14. monome arc 集成（v1.7 新增）
+
+### 14.1 定位
+
+- grid = 离散状态总览 + 点按；arc = 循环浏览 + 连续调节 + 环形进度，两者互补。
+- arc 是**可选设备**：daemon 启动时尝试连接，未插入则静默跳过，不影响 grid 主链路。
+
+### 14.2 硬件与协议
+
+- 4 个无极旋钮（带按下），每旋钮 64 颗 LED（亮度 0-15）。
+- 设备枚举：`/serialosc/list` 每设备一条回复；grid（"monome 128"）与 arc（"monome arc"）同时插着时**必须按 dev_type 区分**（`MonomeConnection.connect` 排除 "arc"，`ArcConnection.connect` 只挑 "arc"）。
+- 环渲染：`/ring/map <n> <l0..l63>`；整环 `/ring/all <n> <l>`。
+- 事件：`<prefix>/enc/delta <n> <delta>`（转动增量，正=顺时针）、`<prefix>/enc/key <n> <state>`（1=按下）。
+
+### 14.3 会话巡航环（ring 0，本步交付）
+
+- grid 的 16 列映射为环上 16 段（每段 4 颗 LED）；段动画复刻列状态：
+  QUEUED/ERROR=微光水波（1-3）、THINKING=随机亮灭（0/8）、WORKING=追光（6-12，沿环流动）、
+  BLOCKED=慢闪（0-15，1Hz）、DONE=同步呼吸（4-15，2.4s）；空列=占位微光 1。
+- **亮游标**（15 满亮 × 4 颗）= 巡航焦点；转动旋钮 0 移动焦点（增量累积制，
+  满 8 delta 步进一格，环绕）；按下旋钮 0 = 切入焦点列会话（等价 grid 按列 select）；
+  焦点列是空列 = 新建任务（等价 grid 空列 y0~3）。
+- grid 按列 select 时巡航焦点跟随（`CruiseController.sync_focus`）。
+- 巡航数据来源 = daemon 已有的 `store.tasks`（无需额外 CDP）；按下才走 CDP（后台 worker）。
+
+### 14.4 后续迭代（未实现）
+
+- ring 1 = 回答滚轮（转动滚对话、按下跳底部）；ring 2 = 审批选择器；
+  ring 3 = 选中会话的子 agent 监视（transcript 里 Agent function_call 配对追踪）。
+
 ## 9. 变更记录
 
 | 版本 | 日期 | 说明 |
@@ -665,3 +695,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.4 | 2026-10-12 | **DONE 呼吸灯 + CDP 状态纠偏**（3.5/11.5）：①DONE 从静态全亮改为 4 点同步正弦呼吸（4↔15，2.4s 周期，顺畅无顿挫）；②`list_conversations` 增读 `running`（`.wb-icon--spin` 旋转菊花）与 `tag`（`.cb-agent-card__status-tag`），session sync 纠偏：tag「已完成」→DONE、「待确认」→BLOCKED、running=False 但卡 WORKING/THINKING → QUEUED——根治「用户结束任务后 hook 乱序致永卡跑马灯」 |
 | 1.5 | 2026-10-12 | **DONE 检测换用未读小绿点**（11.5）：反编译 WorkBuddy 前端确认「已完成」文字标签实际从不渲染（呼吸灯从未触发的根因），真正的完成标记是卡片头部的 `_unreadDot_` 未读绿点；纠偏改为 unread→DONE、绿点消失→QUEUED，与 WorkBuddy 自身的已读/未读语义严格一致 |
 | 1.6 | 2026-10-12 | **收起文件夹的会话从 grid 消失**（11.5）：反编译确认收起时会话项 DOM 保留、仅外层容器加 `_collapsed_` class；`list_conversations` 过滤收起文件夹内的会话，收起的列随 5s 同步消失、展开回归 |
+| 1.7 | 2026-10-12 | **monome arc 集成：会话巡航环**（第 14 章）：ring 0 映射 16 列状态（段动画复刻列状态语义），转动旋钮移动亮游标、按下切入会话（空列=新建）；设备枚举按 dev_type 区分 grid/arc（防错连）；arc 为可选设备，未插入静默跳过；真机冒烟通过（M0152775 monome arc G） |

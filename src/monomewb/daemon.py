@@ -666,29 +666,69 @@ def run() -> None:
                                 flush=True,
                             )
 
-            # 3.5 轮询 arc 旋钮事件（巡航环：转动移焦点、按下切入）
+            # 3.5 轮询 arc 旋钮事件（v2.3：每帧排空全部积压事件，同环 delta 合并）。
+            # 原实现每帧只取 1 条（30 FPS = 每秒消化 30 条），而快拧时编码器
+            # 一秒报几十~上百条 → 事件在 socket 缓冲区越积越多，之后的环操作
+            # 全部排队延迟（实测"拧完好几秒还在动"）。排空 + 合并后语义不变：
+            # apply_delta 内部本来就是按累积量循环步进。
             if arc is not None:
-                enc = arc.poll_enc()
-                if enc is not None and in_grace:
-                    grace_dropped += 1
-                    enc = None
-                # arc 按下防抖：机械抖动/拧动扭矩会在几十 ms 内连发 press
-                if (
-                    enc is not None
-                    and enc[0] == "key"
-                    and enc[2] == 1
-                ):
+                deltas = [0, 0, 0, 0]
+                arc_presses: list[int] = []  # 本帧按下（press）的旋钮编号
+                while True:
+                    enc = arc.poll_enc()
+                    if enc is None:
+                        break
+                    if in_grace:
+                        grace_dropped += 1
+                        continue
+                    kind, n, val = enc
+                    if kind == "delta":
+                        deltas[n] += val
+                    elif val == 1:
+                        arc_presses.append(n)
+                # 按下防抖：机械抖动/拧动扭矩会在几十 ms 内连发 press，
+                # 一帧内的多个 press 只认一次（同一防抖窗口也覆盖跨帧连发）。
+                if arc_presses:
                     now_p = time.monotonic()
                     if now_p - last_arc_confirm < ARC_CONFIRM_DEBOUNCE_SEC:
-                        enc = None
+                        arc_presses = []
                     else:
                         last_arc_confirm = now_p
-                if enc is not None:
-                    kind, n, val = enc
-                    if n == 0 and kind == "delta":
-                        cruise.apply_delta(val)
-                    elif n == 0 and kind == "key" and val == 1:
-                        # 按下确认：焦点列有任务→切会话；空列→新建
+                        arc_presses = arc_presses[:1]
+                # ---- 转动（四环各应用一次合并后的 delta）----
+                if deltas[0]:
+                    cruise.apply_delta(deltas[0])
+                if deltas[1]:
+                    # ring 1 回答滚轮：满阈值产生滚动 tick → CDP 滚动对话视图。
+                    # 队列有积压时合并丢弃（转动很快时不必每 tick 都滚）。
+                    ticks = scroller.apply_delta(deltas[1])
+                    if ticks and cdp_q.qsize() < 4:
+                        dy = ticks * 0.5 * scroller.viewport_px
+
+                        def job(dy=dy):
+                            r = scroll_chat(dy)
+                            if r:
+                                rng = max(1.0, r["sh"] - r["ch"])
+                                scroller.sync(r["st"] / rng, r["ch"] / max(1.0, r["sh"]))
+                        submit_cdp("scroll", job)
+                if deltas[2]:
+                    # ring 2 审批选择器：转动移动选项游标（有审批时才响应）
+                    approval.apply_delta(deltas[2])
+                if deltas[3]:
+                    # ring 3 转动：横向滚动 grid 显示窗口（任务 > 16 时）
+                    old_off = window.offset
+                    window.set_total(len(store.tasks))
+                    new_off = window.apply_delta(deltas[3])
+                    if new_off != old_off:
+                        print(
+                            f"[daemon] [arc window] 窗口 {old_off} -> {new_off} "
+                            f"(共 {len(store.tasks)} 个任务)",
+                            flush=True,
+                        )
+                # ---- 按下（一帧最多一次，见上方防抖）----
+                for n in arc_presses:
+                    if n == 0:
+                        # 巡航确认：焦点列有任务→切会话；空列→新建
                         col = cruise.confirm()
                         cols = to_cols(windowed(store.tasks, window.offset))
                         task = cols[col]
@@ -714,20 +754,7 @@ def run() -> None:
                                     flush=True,
                                 )
                             submit_cdp("select", job)
-                    elif n == 1 and kind == "delta":
-                        # ring 1 回答滚轮：满阈值产生滚动 tick → CDP 滚动对话视图。
-                        # 队列有积压时合并丢弃（转动很快时不必每 tick 都滚）。
-                        ticks = scroller.apply_delta(val)
-                        if ticks and cdp_q.qsize() < 4:
-                            dy = ticks * 0.5 * scroller.viewport_px
-
-                            def job(dy=dy):
-                                r = scroll_chat(dy)
-                                if r:
-                                    rng = max(1.0, r["sh"] - r["ch"])
-                                    scroller.sync(r["st"] / rng, r["ch"] / max(1.0, r["sh"]))
-                            submit_cdp("scroll", job)
-                    elif n == 1 and kind == "key" and val == 1:
+                    elif n == 1:
                         # ring 1 按下：跳到对话底部
                         scroller.jump_bottom()
 
@@ -737,10 +764,7 @@ def run() -> None:
                                 rng = max(1.0, r["sh"] - r["ch"])
                                 scroller.sync(r["st"] / rng, r["ch"] / max(1.0, r["sh"]))
                         submit_cdp("scroll-bottom", job)
-                    elif n == 2 and kind == "delta":
-                        # ring 2 审批选择器：转动移动选项游标（有审批时才响应）
-                        approval.apply_delta(val)
-                    elif n == 2 and kind == "key" and val == 1:
+                    elif n == 2:
                         # ring 2 按下：点击被选审批选项
                         sel = approval.confirm()
                         if sel is not None:
@@ -758,18 +782,7 @@ def run() -> None:
                                     print(f"[daemon] [arc approve] 失败: {e}", flush=True)
                             submit_cdp("approve", job)
                             approval.clear()  # 乐观清空，轮询再按真实状态填
-                    elif n == 3 and kind == "delta":
-                        # ring 3 转动：横向滚动 grid 显示窗口（任务 > 16 时）
-                        old_off = window.offset
-                        window.set_total(len(store.tasks))
-                        new_off = window.apply_delta(val)
-                        if new_off != old_off:
-                            print(
-                                f"[daemon] [arc window] 窗口 {old_off} -> {new_off} "
-                                f"(共 {len(store.tasks)} 个任务)",
-                                flush=True,
-                            )
-                    elif n == 3 and kind == "key" and val == 1:
+                    elif n == 3:
                         # ring 3 按下：窗口跳回第一页
                         if window.offset != 0:
                             window.reset()

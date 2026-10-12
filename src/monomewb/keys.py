@@ -30,6 +30,18 @@ def to_cols(tasks: list[Task]) -> list[Task | None]:
     return cols
 
 
+def windowed(tasks: list[Task], offset: int) -> list[Task]:
+    """横向滚动窗口视图（v2.2）：返回 tasks[offset:offset+16]。
+
+    任务列表可超过 16 个，grid/巡航环一次只显示一个 16 列窗口；
+    offset 由 arc ring 3 转动控制（WindowController）。渲染、按键映射、
+    巡航环、ring 3 数据源必须统一走这个视图，保证亮灭与窗口一致。
+    """
+    if offset <= 0:
+        return tasks[:WIDTH]
+    return tasks[offset:offset + WIDTH]
+
+
 @dataclass(frozen=True)
 class KeyEvent:
     x: int

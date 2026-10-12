@@ -17,8 +17,10 @@
 - ring 2 = 审批选择器：屏幕上出现审批卡片
   （.conversation-high-credit-approval__option）时点亮，转动在选项间移动
   游标，按下点击确认；无审批时熄灭。
-- ring 3 = 子 agent 监视：焦点会话 transcript 里的子 agent（Agent/Task
-  工具调用配对）映射为 8 段，运行=追光、完成=呼吸、失败=慢闪。
+- ring 3 = 子 agent 监视 + 横向窗口滚动：显示焦点会话的子 agent 状态
+  （8 段，运行=追光、完成=呼吸、失败=慢闪）；转动 = 平移 grid 的 16 列
+  显示窗口（任务超过 16 个时浏览全部，两端钳制不环绕），按下 = 回到
+  第一页（WindowController）。
 """
 from __future__ import annotations
 
@@ -305,7 +307,54 @@ def render_approval_ring(option_count: int, sel: int, t: float) -> list[int]:
     return ring
 
 
-# ---------- ring 3：子 agent 监视 ----------
+# ---------- ring 3：子 agent 监视 + 横向窗口滚动 ----------
+
+
+class WindowController:
+    """grid 横向滚动窗口（旋钮 3 转动）纯逻辑。
+
+    任务列表可以超过 16 个，grid/巡航环一次只显示 16 列；
+    offset 表示当前窗口左边缘在任务列表中的下标。
+    转动满 step 偏移 1 列（不环绕），两端钳制；任务总数变化时自动收敛。
+    """
+
+    _STEP = 16  # 累积多少 delta 滚动 1 列（与巡航环灵敏度一致）
+
+    def __init__(self, step: int | None = None, width: int = COLS) -> None:
+        if step is not None:
+            self._STEP = max(1, step)
+        self.width = width
+        self.offset = 0
+        self._total = 0
+        self._acc = 0
+
+    def set_total(self, n: int) -> None:
+        """任务总数变化时调用：钳制 offset 到合法范围。"""
+        self._total = max(0, n)
+        max_off = max(0, self._total - self.width)
+        if self.offset > max_off:
+            self.offset = max_off
+            self._acc = 0
+
+    def apply_delta(self, delta: int) -> int:
+        """累积转动增量，返回新的 offset。顺时针（正）= 窗口右移。"""
+        max_off = max(0, self._total - self.width)
+        self._acc += delta
+        while self._acc >= self._STEP:
+            self._acc -= self._STEP
+            if self.offset < max_off:
+                self.offset += 1
+        while self._acc <= -self._STEP:
+            self._acc += self._STEP
+            if self.offset > 0:
+                self.offset -= 1
+        return self.offset
+
+    def reset(self) -> None:
+        """按下：跳回第一页（offset=0）。"""
+        self.offset = 0
+        self._acc = 0
+
 
 _SUBAGENT_SEGS = 8                 # 最多显示 8 个子 agent
 _SUBAGENT_SEG_LEDS = RING_LEDS // _SUBAGENT_SEGS  # 每段 8 颗

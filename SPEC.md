@@ -700,6 +700,19 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
   2.4s）、error=慢闪（0-12，1Hz）；空段灭。焦点空列/非会话任务整环灭。
 - 调试入口：`python -m monomewb.subagents <session_id>` 打印解析结果（真机验证用）。
 
+### 14.6.1 横向滚动窗口（ring 3 转动，v2.2）
+
+- 任务列表可超过 16 个，grid/巡航环一次只显示 16 列；`WindowController.offset`
+  = 窗口左边缘在任务列表中的下标。
+- **转动 ring 3**：满 step（默认 16，与巡航同灵敏度，`MONOMEWB_ARC_WINDOW_STEP`
+  可调）窗口平移 1 列——顺时针右移、逆时针左移，两端钳制不环绕；
+  任务总数变化时 offset 自动收敛（`set_total`）。
+- **按下 ring 3**：窗口跳回第一页（offset=0）。
+- **一致性约束**：grid 渲染、grid 按键映射、巡航环渲染、巡航确认、ring 3
+  子 agent 数据源统一走 `windowed(tasks, offset)` 视图——窗口移动后移出
+  范围的列立即熄灭，亮灯集合始终 = 当前窗口。
+- 窗口是 daemon 本地视图状态，不回写状态文件，重启后回到第一页。
+
 ### 14.7 视图状态轮询（v1.8）
 
 - daemon 每 2s（`MONOMEWB_VIEW_SYNC_INTERVAL`）在 cdp-worker 里执行
@@ -747,3 +760,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.9 | 2026-10-12 | **arc 转动灵敏度下调**：巡航/滚动/审批步进阈值 `_STEP` 8→16（用户反馈拧起来过于敏感）；`_STEP` 改为构造参数，巡航/滚动可用 `MONOMEWB_ARC_CRUISE_STEP` / `MONOMEWB_ARC_SCROLL_STEP` 环境变量微调 |
 | 2.0 | 2026-10-13 | **巡航焦点游标改为中间 2 颗常亮**（14.3）：原 4 颗全亮会盖住焦点列的状态动画（聚焦到 WORKING 列反而看不见跑马灯）；改为焦点段中间 2 颗 15 常亮作选中标记、两侧 2 颗继续跑状态动画，焦点与任务状态同时可见 |
 | 2.1 | 2026-10-13 | **修复重启后"自动新建任务+自动开语音"**（7.8）：根因是 serialosc 在 daemon 重启后把停机期间积压的按键/旋钮事件**流式重放**给新注册端口，而启动瞬时清空有竞态（清空跑完重放才到）。修复：①启动 1s 宽限期（`MONOMEWB_INPUT_GRACE_SEC`）内丢弃全部 grid/arc 输入事件；②arc 按下确认 400ms 防抖（`MONOMEWB_ARC_CONFIRM_DEBOUNCE_SEC`），免疫旋钮开关机械抖动 |
+| 2.2 | 2026-10-13 | **ring 3 横向滚动窗口**（14.6.1）：任务超过 16 个时，转动 ring 3 平移 grid/巡航环的 16 列显示窗口（满 step 移 1 列、两端钳制不环绕、任务变少自动收敛），按下回第一页；grid 渲染、按键映射、巡航环、巡航确认、ring 3 子 agent 数据源统一走 `windowed(tasks, offset)` 视图，移出窗口的列立即熄灭；`MONOMEWB_ARC_WINDOW_STEP` 可调灵敏度 |

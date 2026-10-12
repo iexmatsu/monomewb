@@ -203,3 +203,66 @@ def test_render_subagent_ring():
 def test_render_subagent_ring_caps_at_eight():
     ring = render_subagent_ring(["done"] * 12, t=0.6)
     assert len(ring) == RING_LEDS  # 只取最后 8 个，整环画满不越界
+
+
+# ---------- ring 3：横向滚动窗口（v2.2）----------
+
+from monomewb.arc import WindowController
+from monomewb.keys import windowed
+from monomewb.model import Task
+
+
+def _mk_tasks(n: int) -> list[Task]:
+    return [
+        Task(id=f"t{i}", label=f"task{i}", progress=0, state=TaskState.QUEUED)
+        for i in range(n)
+    ]
+
+
+def test_window_controller_threshold_and_clamp():
+    w = WindowController(step=8)
+    w.set_total(20)  # 最多 offset = 20-16 = 4
+    assert w.apply_delta(7) == 0   # 未满阈值不动
+    assert w.apply_delta(1) == 1   # 满 8 → 右移 1 列
+    assert w.apply_delta(8 * 10) == 4  # 连续右移，钳制在上界 4
+    assert w.apply_delta(8) == 4       # 到顶后不再越界
+    assert w.apply_delta(-8) == 3      # 逆时针左移
+    assert w.apply_delta(-8 * 10) == 0  # 钳制在下界 0
+    assert w.apply_delta(-8) == 0
+
+
+def test_window_controller_no_scroll_when_fits():
+    w = WindowController(step=8)
+    w.set_total(10)  # 不足一屏，不可滚动
+    assert w.apply_delta(8 * 5) == 0
+    w.set_total(16)  # 刚好一屏也不可滚动
+    assert w.apply_delta(8 * 5) == 0
+
+
+def test_window_controller_total_shrink_converges():
+    w = WindowController(step=8)
+    w.set_total(30)
+    w.apply_delta(8 * 20)
+    assert w.offset == 14
+    w.set_total(18)  # 任务变少 → offset 自动收敛
+    assert w.offset == 2
+
+
+def test_window_controller_reset():
+    w = WindowController(step=8)
+    w.set_total(30)
+    w.apply_delta(8 * 5)
+    assert w.offset == 5
+    w.reset()  # 按下回第一页
+    assert w.offset == 0
+    assert w.apply_delta(7) == 0  # 残量已清零
+
+
+def test_windowed_view():
+    tasks = _mk_tasks(20)
+    assert [t.id for t in windowed(tasks, 0)] == [f"t{i}" for i in range(16)]
+    assert [t.id for t in windowed(tasks, 4)] == [f"t{i}" for i in range(4, 20)]
+    assert len(windowed(tasks, 4)) == 16
+    # 尾部不足 16 个时按实际数量返回（空列由 to_cols 补 None）
+    assert [t.id for t in windowed(tasks, 18)] == ["t18", "t19"]
+    assert windowed(tasks, 0) == tasks[:16]

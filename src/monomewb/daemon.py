@@ -24,12 +24,12 @@ import time
 
 from .model import Task, TaskState
 from .grid import GridState
-from .keys import KeyEvent, InteractionMapper, to_cols
+from .keys import KeyEvent, InteractionMapper, to_cols, windowed
 from .state import StateFile, StateStore
 from .interactive import MonomeConnection
 from .arc import (
     ArcConnection, CruiseController, render_cruise_ring,
-    ScrollController, ApprovalController,
+    ScrollController, ApprovalController, WindowController,
     render_scroll_ring, render_approval_ring, render_subagent_ring,
 )
 from .session_switch import (
@@ -394,6 +394,10 @@ def run() -> None:
         step=int(os.environ.get("MONOMEWB_ARC_SCROLL_STEP", "16"))
     )
     approval = ApprovalController()
+    # 横向滚动窗口（v2.2）：任务超过 16 个时，ring 3 转动平移显示窗口。
+    window = WindowController(
+        step=int(os.environ.get("MONOMEWB_ARC_WINDOW_STEP", "16"))
+    )
     subagent_statuses: list[str] = []  # ring 3：焦点会话的子 agent 状态（worker 线程填）
     try:
         arc = ArcConnection()
@@ -433,10 +437,14 @@ def run() -> None:
     last_arc_confirm = 0.0
 
     def render_and_send(t: float | None = None) -> None:
+        # 横向滚动窗口：任务数变化先收敛 offset，再取 16 列窗口视图。
+        # grid、巡航环、按键映射、ring 3 全部用同一个 view，保证亮灭一致。
+        window.set_total(len(store.tasks))
+        view = windowed(store.tasks, window.offset)
         if t is None:
-            grid.render(store.tasks)
+            grid.render(view)
         else:
-            grid.render_frame(store.tasks, t)
+            grid.render_frame(view, t)
         if conn is not None:
             try:
                 conn.send_frame(grid.levels)
@@ -449,7 +457,7 @@ def run() -> None:
             try:
                 rt = t if t is not None else time.monotonic()
                 col_states = [
-                    c.state if c is not None else None for c in to_cols(store.tasks)
+                    c.state if c is not None else None for c in to_cols(view)
                 ]
                 arc.send_ring(0, render_cruise_ring(col_states, cruise.focus, rt))
                 arc.send_ring(
@@ -503,7 +511,7 @@ def run() -> None:
 
         # ring 3：巡航焦点列 → 会话 → transcript 子 agent 状态
         sid = None
-        cols = to_cols(store.tasks)
+        cols = to_cols(windowed(store.tasks, window.offset))
         if 0 <= cruise.focus < len(cols):
             task = cols[cruise.focus]
             if task is not None:
@@ -568,7 +576,8 @@ def run() -> None:
                     x, y, s = ev
                     if s == 1:  # 只处理按下
                         key = KeyEvent(x=x, y=y, state=s)
-                        cols = to_cols(store.tasks)
+                        # 按键列号相对当前窗口（与渲染视图一致）
+                        cols = to_cols(windowed(store.tasks, window.offset))
                         task, action = apply_key_action(cols, key, mapper)
                         # 记录原始坐标，便于排查"按键位置对不对"
                         print(f"[daemon] 按键 (x={x}, y={y}) -> {action}", flush=True)
@@ -681,7 +690,7 @@ def run() -> None:
                     elif n == 0 and kind == "key" and val == 1:
                         # 按下确认：焦点列有任务→切会话；空列→新建
                         col = cruise.confirm()
-                        cols = to_cols(store.tasks)
+                        cols = to_cols(windowed(store.tasks, window.offset))
                         task = cols[col]
                         print(
                             f"[daemon] [arc] 巡航确认 列 {col} "
@@ -749,6 +758,22 @@ def run() -> None:
                                     print(f"[daemon] [arc approve] 失败: {e}", flush=True)
                             submit_cdp("approve", job)
                             approval.clear()  # 乐观清空，轮询再按真实状态填
+                    elif n == 3 and kind == "delta":
+                        # ring 3 转动：横向滚动 grid 显示窗口（任务 > 16 时）
+                        old_off = window.offset
+                        window.set_total(len(store.tasks))
+                        new_off = window.apply_delta(val)
+                        if new_off != old_off:
+                            print(
+                                f"[daemon] [arc window] 窗口 {old_off} -> {new_off} "
+                                f"(共 {len(store.tasks)} 个任务)",
+                                flush=True,
+                            )
+                    elif n == 3 and kind == "key" and val == 1:
+                        # ring 3 按下：窗口跳回第一页
+                        if window.offset != 0:
+                            window.reset()
+                            print("[daemon] [arc window] 窗口回到第一页", flush=True)
 
             # 4. 自适应 sleep：补足到目标帧间隔（避免固定 sleep 导致帧率漂移）
             elapsed = time.monotonic() - frame_start

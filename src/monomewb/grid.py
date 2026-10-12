@@ -31,7 +31,8 @@ _STATUS_BRIGHT: dict[TaskState, int] = {
 #   random  随机亮灭（电子管矩阵，快速）
 #   marquee 正弦跑马灯（4 点依次亮，秩序感）
 #   blink   方波闪烁（4 点同步）
-# (kind, lo, hi, p)：p 含义因 kind 而异（noise=波速(周期/秒), random=帧率, marquee=周期秒, blink=频率Hz）
+#   breath  呼吸灯：4 点同步正弦起伏（顺畅缓慢）
+# (kind, lo, hi, p)：p 含义因 kind 而异（noise=波速(周期/秒), random=帧率, marquee=周期秒, blink=频率Hz, breath=周期秒）
 #
 # 水波参数（次要状态，刻意低亮度 + 明显流动感）：
 #   lo/hi 压到 1~4，弱于 THINKING(8) / WORKING(12) 与命令键底标(5~8)，避免视觉冲突；
@@ -41,7 +42,9 @@ _ANIMATION: dict[TaskState, tuple[str, int, int, float]] = {
     TaskState.THINKING: ("random", 0, 8, 6.0),          # 随机亮灭（思考感）
     TaskState.WORKING: ("marquee", 6, 12, 0.6),         # 跑马灯（秩序感）
     TaskState.BLOCKED: ("blink", 0, ALERT_BRIGHT, 1.0), # 慢闪（等待审批）
-    TaskState.DONE: ("static", ALERT_BRIGHT, ALERT_BRIGHT, 0.0),  # 全亮（完成）
+    # DONE 呼吸灯（v1.4）：4 点同步正弦起伏，周期 2.4s，亮度 4~15。
+    # 范围宽 + 周期长 = 每帧步进小（30fps 下约 0.5 级/帧），肉眼无顿挫感。
+    TaskState.DONE: ("breath", 4, ALERT_BRIGHT, 2.4),   # 呼吸（完成，顺畅缓慢）
     # ERROR 实际来源只有「用户主动按停止」（cancel → ERROR 终态），不是系统异常。
     # 主动停止不需要告警（v1.2 去掉 3Hz 快闪）——v1.3 按用户要求直接回到空闲水波：
     # 停止 = 回到待命，视觉与 QUEUED 完全一致；列仍在（可切会话/朗读/重新提问复活）。
@@ -103,6 +106,10 @@ def status_brightness(state: TaskState, row: int, col: int, t: float) -> int:
         phase = (t / p - row * 0.25) % 1.0
         v = math.sin(2.0 * math.pi * phase)
         return lo + round((hi - lo) * max(0.0, v))
+    if kind == "breath":
+        # 呼吸：4 点同步，正弦全摆（不过零截断），缓慢顺畅
+        v = (math.sin(2.0 * math.pi * t / p) + 1.0) * 0.5
+        return lo + round((hi - lo) * v)
     # blink
     if math.sin(2.0 * math.pi * p * t) >= 0:
         return hi

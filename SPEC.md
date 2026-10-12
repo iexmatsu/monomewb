@@ -120,7 +120,7 @@ ERROR     → （终态，不可迁移）
 | `DONE` | 15 | 最亮（完成） |
 | `ERROR` | 3 | 与 QUEUED 一致（已停止 = 回到空闲水波） |
 
-> 亮度相近的状态（BLOCKED vs DONE、THINKING vs ERROR）靠动画（3.5）进一步区分：BLOCKED 闪烁、DONE 常亮；THINKING 随机亮灭、ERROR 水波（v1.3 起与 QUEUED 一致——停止即回到空闲）。
+> 亮度相近的状态（BLOCKED vs DONE、THINKING vs ERROR）靠动画（3.5）进一步区分：BLOCKED 闪烁、DONE 呼吸（v1.4）；THINKING 随机亮灭、ERROR 水波（v1.3 起与 QUEUED 一致——停止即回到空闲）。
 
 ### 3.4 渲染输出约束
 
@@ -141,7 +141,7 @@ ERROR     → （终态，不可迁移）
 | `WORKING` | 呼吸（正弦缓动，快） | 6 ↔ 12 | 0.35s 一个完整周期 |
 | `BLOCKED` | 方波闪烁 | 15 ↔ 0 | 1.0 Hz（0.5s 亮 / 0.5s 灭） |
 | `ERROR` | value noise 水波 | 1 ~ 4 | 1.1 周期/秒（v1.3：停止 = 回到空闲，与 QUEUED 完全一致） |
-| `DONE` | 静态 | 15（不变） | — |
+| `DONE` | 呼吸灯（4 点同步正弦） | 4 ↔ 15 | 2.4s 周期（v1.4：完成 = 顺畅呼吸） |
 
 约束：
 
@@ -566,6 +566,10 @@ monome 默认只显示「hook 触发的活跃会话」，但用户希望显示**
 - 新增会话：占位为 `THINKING`/progress=0（等待 hook 事件更新真实状态）。
 - 非 hook 任务（MCP `t*`）原样保留。
 - **空会话列表**（CDP 暂时不可用）：保留现有会话任务，不误删。
+- **CDP 状态纠偏**（v1.4）：侧边栏是 WorkBuddy 自渲染的真实状态，可信度高于 hook 事件流（并发短进程，Stop/PostToolUse 会乱序，曾致「用户结束后任务永卡 WORKING」）。`list_conversations` 额外读 `running`（卡片有 `.wb-icon--spin` 旋转菊花）与 `tag`（`.cb-agent-card__status-tag` 文字）：
+  - tag 含「已完成」→ `DONE`（呼吸灯）；tag 含「待确认」→ `BLOCKED`（慢闪）；
+  - `running=False` 但状态是 `WORKING`/`THINKING` → 卡死，纠为 `QUEUED`（水波）；
+  - `running=True` → 不动（等 hook 推进，避免抖动）；终态（`DONE`/`ERROR`）不被纠偏。
 
 daemon 集成：
 
@@ -656,3 +660,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 1.1 | 2026-10-03 | **修复 CDP 不可用导致的水波卡顿/按键卡死**（7.7）：所有 CDP 操作移入 daemon `cdp-worker` 后台线程（渲染主循环零阻塞，动画不再卡顿）；`session_switch._connect` 加 8s 熔断器（连接失败后冷却期内立即失败，不再每次等数秒超时）；cancel 保持主循环即时 ERROR 反馈 |
 | 1.2 | 2026-10-07 | **ERROR 动画从 3Hz 快闪改为静态微光(2)**：ERROR 实际来源只有用户主动按停止（cancel），主动行为不需要急促告警；列仍在（可切会话/朗读），视觉退场；`_STATUS_BRIGHT[ERROR]` 8→2 |
 | 1.3 | 2026-10-07 | **ERROR 渲染直接回到空闲水波**（取代 v1.2 的静态微光）：停止 = 回到待命，`_ANIMATION[ERROR]` 改为与 QUEUED 相同的 `("noise",1,4,1.1)`，`_STATUS_BRIGHT[ERROR]` 2→3；列仍在（可切会话/朗读/重新提问复活），无告警动画 |
+| 1.4 | 2026-10-12 | **DONE 呼吸灯 + CDP 状态纠偏**（3.5/11.5）：①DONE 从静态全亮改为 4 点同步正弦呼吸（4↔15，2.4s 周期，顺畅无顿挫）；②`list_conversations` 增读 `running`（`.wb-icon--spin` 旋转菊花）与 `tag`（`.cb-agent-card__status-tag`），session sync 纠偏：tag「已完成」→DONE、「待确认」→BLOCKED、running=False 但卡 WORKING/THINKING → QUEUED——根治「用户结束任务后 hook 乱序致永卡跑马灯」 |

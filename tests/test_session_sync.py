@@ -5,8 +5,10 @@ from monomewb.model import Task, TaskState
 from monomewb.session_sync import merge_sessions
 
 
-def _session(sid: str, title: str) -> dict:
-    return {"id": sid, "title": title, "selected": False}
+def _session(sid: str, title: str, running: bool = True, tag: str = "") -> dict:
+    # running 默认 True：模拟「会话仍在运行」的常规情形，
+    # 不触发 CDP 纠偏（running=False 会把卡死的 WORKING/THINKING 纠为 QUEUED）
+    return {"id": sid, "title": title, "selected": False, "running": running, "tag": tag}
 
 
 def test_merge_adds_new_sessions_as_queued():
@@ -71,6 +73,61 @@ def test_merge_empty_sessions_keeps_existing():
     existing = [Task(id="hook:a", label="会话A", progress=0, state=TaskState.THINKING)]
     merged, changed = merge_sessions(existing, [])
     assert changed is False
+
+
+def test_cdp_correction_stuck_working_to_queued():
+    # 用户在 WorkBuddy 结束任务后，hook 竞态（Stop 被迟到的 PostToolUse 覆盖）
+    # 导致状态卡 WORKING 跑马灯；CDP 侧边栏无运行标记 → 纠为 QUEUED 水波
+    existing = [Task(id="hook:a", label="会话A", progress=1, state=TaskState.WORKING)]
+    merged, changed = merge_sessions(existing, [_session("a", "会话A", running=False)])
+    t = next(x for x in merged if x.id == "hook:a")
+    assert t.state is TaskState.QUEUED
+    assert changed is True
+
+
+def test_cdp_correction_stuck_thinking_to_queued():
+    existing = [Task(id="hook:a", label="会话A", progress=0, state=TaskState.THINKING)]
+    merged, changed = merge_sessions(existing, [_session("a", "会话A", running=False)])
+    t = next(x for x in merged if x.id == "hook:a")
+    assert t.state is TaskState.QUEUED
+    assert changed is True
+
+
+def test_cdp_correction_keeps_active_when_running():
+    # 侧边栏有运行标记（旋转菊花）→ 不动 hook 推进的活跃状态
+    for state in (TaskState.THINKING, TaskState.WORKING, TaskState.BLOCKED):
+        existing = [Task(id="hook:a", label="会话A", progress=1, state=state)]
+        merged, changed = merge_sessions(existing, [_session("a", "会话A", running=True)])
+        t = next(x for x in merged if x.id == "hook:a")
+        assert t.state is state
+        assert changed is False
+
+
+def test_cdp_tag_done_and_pending():
+    # 「已完成」→ DONE 呼吸灯；「待确认」→ BLOCKED 慢闪
+    existing = [
+        Task(id="hook:a", label="A", progress=1, state=TaskState.WORKING),
+        Task(id="hook:b", label="B", progress=1, state=TaskState.WORKING),
+    ]
+    sessions = [
+        _session("a", "A", running=False, tag="已完成"),
+        _session("b", "B", running=True, tag="待确认"),
+    ]
+    merged, changed = merge_sessions(existing, sessions)
+    ta = next(x for x in merged if x.id == "hook:a")
+    tb = next(x for x in merged if x.id == "hook:b")
+    assert ta.state is TaskState.DONE
+    assert tb.state is TaskState.BLOCKED
+    assert changed is True
+
+
+def test_cdp_correction_does_not_touch_terminal_or_queued():
+    # 终态（DONE/ERROR）与空闲态不被纠偏影响
+    for state in (TaskState.DONE, TaskState.ERROR, TaskState.QUEUED):
+        existing = [Task(id="hook:a", label="A", progress=0, state=state)]
+        merged, changed = merge_sessions(existing, [_session("a", "A", running=False)])
+        t = next(x for x in merged if x.id == "hook:a")
+        assert t.state is state
     assert len(merged) == 1
 
 

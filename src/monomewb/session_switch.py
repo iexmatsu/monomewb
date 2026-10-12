@@ -151,12 +151,19 @@ def build_click_js(session_id: str) -> str:
 
 
 def build_list_js() -> str:
-    """生成枚举会话列表的 JS（返回 [{id, title, selected}]）。"""
+    """生成枚举会话列表的 JS（返回 [{id, title, selected, running, tag}]）。
+
+    running：卡片内存在旋转菊花（wb-icon--spin）= agent 正在运行。
+    tag：状态标签文字（如「待确认」「已完成」），无则空串。
+    这两个字段是 CDP 侧的真实状态，用于纠正 hook 事件竞态导致的卡死状态。
+    """
     return (
         "(() => [...document.querySelectorAll('.conversation-item')].map(el => ({"
         f"id: el.getAttribute('{_ITEM_ID_ATTR}'),"
         "title: (el.innerText || '').replace(/\\s+/g,' ').trim().slice(0,60),"
-        "selected: !!el.querySelector('.' + '_selected_1ufy3_20')"
+        "selected: !!el.querySelector('.' + '_selected_1ufy3_20'),"
+        "running: !!el.querySelector('.wb-icon--spin'),"
+        "tag: ((el.querySelector('.cb-agent-card__status-tag')||{}).innerText||'').trim()"
         "})))()"
     )
 

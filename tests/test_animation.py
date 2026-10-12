@@ -7,12 +7,29 @@ from monomewb.grid import GridState, status_brightness, ALERT_BRIGHT
 
 # ---------- status_brightness ----------
 
-def test_static_states_constant_brightness():
-    # DONE 是静态态，任意时刻、任意 row/col 亮度恒为 15
+def test_done_breath_range_and_smoothness():
+    # DONE 呼吸灯（v1.4）：亮度在 4~15 之间正弦起伏，且相邻小时间步变化不超过 1 级
+    # （顺畅、无一卡一卡的顿挫感）
+    prev = {}
     for row in range(4):
-        for col in range(3):
-            assert status_brightness(TaskState.DONE, row, col, 0.0) == ALERT_BRIGHT
-            assert status_brightness(TaskState.DONE, row, col, 999.0) == ALERT_BRIGHT
+        for i in range(240):
+            t = i * 0.01  # 10ms 步进（比 30fps 更密）
+            b = status_brightness(TaskState.DONE, row, 0, t)
+            assert 4 <= b <= ALERT_BRIGHT
+            if row in prev:
+                assert abs(b - prev[row]) <= 1, f"呼吸不顺畅: row={row} t={t} {prev[row]}->{b}"
+            prev[row] = b
+
+
+def test_done_breath_is_synchronized_and_periodic():
+    # 4 点同步（row 无关），周期 2.4s
+    p = 2.4
+    for t in [0.0, 0.3, 0.6, 1.1, 2.0]:
+        vals = {status_brightness(TaskState.DONE, row, 0, t) for row in range(4)}
+        assert len(vals) == 1, f"呼吸应 4 点同步, t={t}: {vals}"
+        # 浮点边界允许 ±1 级量化误差
+        assert abs(status_brightness(TaskState.DONE, 0, 0, t)
+                   - status_brightness(TaskState.DONE, 0, 0, t + p)) <= 1
 
 
 def test_noise_stays_within_range():
@@ -136,13 +153,13 @@ def test_brightness_always_int_in_range():
 
 # ---------- render_frame ----------
 
-def test_render_frame_matches_render_for_static_state():
-    # DONE 态是静态的，render_frame 在任意时刻应等于 render
+def test_render_frame_done_breath_mid_brightness():
+    # DONE 呼吸中值附近：render_frame 状态区亮度在呼吸范围内
     task = Task(id="1", label="w", progress=3, state=TaskState.DONE)
-    g1, g2 = GridState(), GridState()
-    g1.render([task])
-    g2.render_frame([task], 0.0)
-    assert g1.levels == g2.levels
+    g = GridState()
+    g.render_frame([task], 0.6)  # t=0.6s = 1/4 周期，正弦峰值
+    for row in range(4):
+        assert 4 <= g.levels[row][0] <= 15
 
 
 def test_render_frame_fills_status_rows():

@@ -148,8 +148,34 @@ ERROR     → （终态，不可迁移）
 - 亮度始终取整到 0–15 闭区间（`round`）。
 - 呼吸用正弦：`bright = lo + (hi - lo) * (0.5 + 0.5 * sin(2πt / period))`。
 - 方波用 `sin` 符号：`bright = hi if sin(2π * freq * t) >= 0 else 0`。
-- daemon 以固定帧率（默认 `MONOMEWB_FPS=20`）持续渲染并推送，而非仅在状态变更时推送；状态无变更时仍以帧率刷新动画帧。
+- daemon 以固定帧率（默认 `MONOMEWB_FPS=30`）持续渲染并推送，而非仅在状态变更时推送；状态无变更时仍以帧率刷新动画帧。
 - 暂停（`paused=True`）任务的状态灯走 `QUEUED` 的静态（弱提示"暂停中"）。
+- **帧定时精度（v2.15，macOS 特有）**：daemon 主循环用「自适应 sleep + 忙等」补足帧间隔。
+  终端里跑的进程 sleep 精度正常（超出 1~5ms）；但 **launchd 启动的后台进程会被内核
+  timer coalescing 合并定时器**——实测请求 17.8ms 实际睡 ~76ms，30fps 掉到 **10.9fps**，
+  水波纹肉眼可见地一卡一卡（Windows 无此机制，所以 PC 上更顺）。
+  处理：一旦某次 sleep 超出 `MONOMEWB_SLEEP_BROKEN_MS`（默认 20ms），自动切换忙等保证帧率
+  （日志会打印一行提示）；LaunchAgent plist 里加 `ProcessType=Interactive` 从源头解除限制。
+  `MONOMEWB_BUSY_WAIT=auto|on|off` 可强制策略。
+- 每 10 秒打印一行帧率诊断：实测 fps、平均帧耗时、渲染+发送耗时、睡眠超时。
+- **每帧零阻塞（v2.15）**：grid / arc 的事件 socket 改用 `setblocking(False)`。
+  原先 `settimeout(0.005)`，每轮排空都要**等满 5ms 超时**才返回 None
+  （grid 一次 + arc 一次，实测主循环帧耗时 17.4ms，其中渲染+发送仅 0.6ms）。
+  改非阻塞后帧耗时降到 **5.2ms**。
+- **sleep 动态补偿**：macOS 的 `time.sleep` 稳定多睡 3~5ms，不补偿时 30fps 只能跑到
+  26.7fps。用最近若干次超时的滑动平均（EMA 0.85/0.15）从下一次请求时长里扣掉，
+  实测回到 **30.0fps**。
+
+### 3.6 选中列标记（v2.12）
+
+WorkBuddy 侧边栏当前选中的那个会话，要在 grid 上一眼可辨：**该列状态区的中间两格（`y=1`、`y=2`）恒亮**。
+
+- 亮度 `SELECT_BRIGHT = 15`（满亮），固定不变，不参与任何动画。
+- 覆盖顺序：状态区 4 点先照常渲染（3.3 / 3.5），随后 `y=1`、`y=2` 被标记覆盖 → 选中列的这 2 格静止，`y=0`、`y=3` 仍走状态动画。
+- 空列（新建任务输入区）不显示标记：`y=1`、`y=2` 保持 0（与 3.2 的新建区底标规则一致）。
+- 数据来源：`Task.selected`（bool，默认 `False`），由 CDP 会话同步写入（11.5）；非会话任务（MCP `t*`）恒为 `False`。
+- 交互即时性：grid 上按列切换会话时做**乐观更新**（本地立刻改写 `selected` 并重渲染），随后 CDP 同步以真实 DOM 状态纠正。
+- 纯函数约束不变：`render` / `render_frame` 只读 `Task.selected`，不改对象。
 
 ## 4. serialosc 通信层（第 1 步新增）
 
@@ -423,7 +449,7 @@ MCP 工具(短生命周期) ──写──> 共享状态文件 state.json ─�
 **契约**：
 
 - **CDP worker 线程**：daemon 启动一个 `cdp-worker` 后台线程，所有 CDP 操作经 `submit_cdp(label, fn)` 入队串行执行（保证按键动作顺序，如先语音后发送）。渲染主循环只保留：状态轮询、渲染推送、按键读取、朗读（子进程异步，无 CDP）。
-- **会话同步入队**：`refresh_sessions` 每 5s 提交一次；队列积压（≥2）时跳过本轮，不堆积。
+- **会话同步入队**：`refresh_sessions` 每 2s（v2.12 起，原 5s）提交一次；队列积压（≥2）时跳过本轮，不堆积。
 - **cancel 即时反馈**：ERROR 状态由主循环立即回写并渲染（不等 worker 的 CDP 往返）；worker 完成停止后再回写一次。
 - **熔断器**（`session_switch._connect`）：一次连接失败后进入 8s 冷却，期间所有 CDP 调用**立即**抛 `CdpError`（0ms，不发起网络请求）；冷却结束允许下一次真实尝试，成功则自动关闭熔断。CDP 长时间不可用时，每个周期最多只有一次真实超时，且发生在 worker 线程，渲染永不冻结。
 
@@ -432,6 +458,21 @@ MCP 工具(短生命周期) ──写──> 共享状态文件 state.json ─�
 - **问题**：daemon 重启后，serialosc 会把停机期间积压的按键/旋钮事件**陆续**重放给新注册端口（几十~几百毫秒内流式到达）。启动时的瞬时清空（poll 到 None 即止）有竞态：清空跑完重放才到 → 被当成新按下（实测：重启后爆发一串空列"巡航确认" → 自动新建任务；积压 y=5 → 自动开语音）。
 - **启动宽限期**：连接后 1s（`MONOMEWB_INPUT_GRACE_SEC`）内到达的所有 grid/arc 事件一律丢弃（渲染正常开始，不阻塞启动）；宽限期结束打印丢弃计数。
 - **arc 按下防抖**：enc/key press 最小间隔 400ms（`MONOMEWB_ARC_CONFIRM_DEBOUNCE_SEC`），免疫旋钮开关机械抖动/拧动扭矩误触。
+
+### 7.9 幽灵按键过滤（v2.11）
+
+- **病症**：用户完全没碰 grid，WorkBuddy 却自己「新建任务 + 打开语音识别」。这个组合精确对应**空列的 voice_new 动作**（`handle_voice_new` 先点「新建任务」页签再点语音按钮），即 daemon 收到了一条 y=5、落在空列的假按键。
+- **成因**（两条，都指向"事件成串涌入"）：
+  1. **serialosc 事件重放**：端口注册失效期间 grid 事件被排队，重新注册时按序灌给新端口（§7.8 已记录重启时的一次性重放）；
+  2. **老硬件串口噪声**：m1000513（2008 年 monome 128）串口偶发噪声字节会被 firmware/serialosc 解析成成串 key 事件。
+- **为什么以前只是"偶尔且集中在 y=5"**：daemon 每帧只取**一条**事件，一串十几个事件被摊到十几帧（30fps 下约 0.5s）逐条执行，看起来就像人快速连点；串尾恰好落在 y=5 时空列就触发「新建+语音」。
+- **三层过滤（`KeyGate`，纯逻辑可测）**：
+  1. **成串短路**：同帧批量取到 ≥3 条且相邻到达间隔 <25ms → 整串丢弃（人类不可能 25ms 内连按 3 次）；
+  2. **注册后静默窗**：每次重发 `/sys/port` 后 300ms（`MONOMEWB_PORT_ASSERT_SILENCE_SEC`）内到达的事件一律丢弃——覆盖"注册触发重放"；
+  3. **同键去抖**：同一 `(x, y, state)` 在 200ms 内重复出现 → 丢弃；
+  4. 越界坐标（噪声可能给出 x>15）直接判非法丢弃。
+- **批量取事件**：`MonomeConnection.poll_keys()` 一次把 socket 缓冲取空（上限 64 条）并记录每条到达时刻——这是成串检测的前提，单条 poll 会把噪声摊平。
+- **取证**：被丢弃事件写入 `~/.workbuddy/logs/monomewb-keys.log`（时间/坐标/原因），daemon 日志同时打印丢弃计数，便于下次确认到底哪类异常在发生。
 
 ## 8. 非目标（当前范围外）
 
@@ -549,6 +590,22 @@ monome 按键 `select` → 切换 WorkBuddy 主窗口焦点到该列对应的 ag
 - WebSocket 握手需 `suppress_origin`（去掉 Origin 头），否则 Chrome 返回 403。
 - 依赖 `websocket-client`（可选依赖，缺失时模块仍可 import，IO 抛 `CdpError`）。
 
+**本机回环探测绝不走代理（v2.14，重要）**：
+
+- `/json` 探测与 target 枚举用 `http.client.HTTPConnection("127.0.0.1", 9222)` 直连，
+  **不能用 `urllib`**——urllib 在 macOS 上会读系统代理（`scutil --proxy` 的
+  `HTTPProxy`/`HTTPPort`，经由 `_scproxy`），也会读 `http_proxy` 环境变量，
+  把发往 `127.0.0.1` 的请求交给代理。
+- 踩过的坑：系统代理是 `127.0.0.1:3213` 且例外列表只有 `*.local`/`169.254/16`
+  （**不含 127.0.0.1**）。终端里的进程有 `http_proxy=http://127.0.0.1:<workbuddy 代理>`，
+  请求能通；而 launchd 启动的 daemon 没有任何 proxy 环境变量 → 落到系统代理 3213
+  → 代理不处理回环地址直接关连接 → `Remote end closed connection without response`。
+  症状极具误导性：**同一个脚本终端里 20/20 成功，daemon 里每次都失败**。
+- 因此 target id 也要缓存（`_WS_URL_CACHE`，60s）：绝大多数调用不再触碰 HTTP 探测，
+  只在连接失败时刷新（WorkBuddy 重启后 target id 会变）。
+- 连接失败会清缓存重试一次（`_connect` 内两次尝试），偶发抖动可自愈；
+  `/json` 请求失败也带一次重试。
+
 ### 11.4 与 daemon 的集成
 
 - `InteractionMapper.handle_key` 返回 `Action("select", col)`（BLOCKED 之外的任务）。
@@ -581,7 +638,10 @@ monome 默认只显示「hook 触发的活跃会话」，但用户希望显示**
 
 daemon 集成：
 
-- 每 `MONOMEWB_SESSION_SYNC_INTERVAL`（默认 5s）执行一次同步。
+- 每 `MONOMEWB_SESSION_SYNC_INTERVAL`（默认 2s，v2.12 起；此前 5s）执行一次同步。
+  该周期同时决定「选中列标记」（3.6）跟随侧边栏切换的速度。
+- 选中态来源：会话卡片上 `data-selected="true"`（与 WorkBuddy 侧边栏高亮、主区 `.workbuddy-topbar-title` 一致）。
+  grid 上按列切会话时先做本地乐观更新（`mark_selected`），随后由本同步以真实 DOM 纠偏。
 - 合并前**重读状态文件**（拿到 hook/MCP 最新写入），避免覆盖并发更新。
 - 写回走 `StateFile` 原子写；与 hook/MCP 的写竞争最坏丢一次增量，下次同步补回。
 
@@ -622,19 +682,28 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 - 朗读键是 **toggle**：无朗读时开始朗读，已在朗读时停止当前朗读。
 - `Action.kind` 扩展 `"speak"`；`handle_key` 仍是纯查询，不改状态。
 
-### 12.4 朗读实现（SAPI）
+### 12.4 朗读实现（SAPI / say，跨平台）
 
 | 函数 | 说明 |
 |---|---|
-| `speak(text, rate=10) -> bool` | 启动朗读（异步，立即返回），用 SAPI `Microsoft Huihui Desktop`；成功启动返回 True |
+| `speak(text, rate=10) -> bool` | 启动朗读（异步，立即返回）；成功启动返回 True |
 | `stop() -> bool` | 停止当前朗读（kill 朗读子进程），返回是否有朗读被停止 |
 | `is_speaking() -> bool` | 是否有朗读正在进行 |
 | `get_latest_answer(session_id) -> str` | 从 transcript 提取最新回答文本 |
 
-- **朗读走独立子进程**：每次 `speak` 启动一个子进程（进程内同步 `SpVoice.Speak` 阻塞到读完），停止 = kill 该子进程。这样「停止朗读」100% 可靠，且避免 SAPI 跨线程 COM marshaling 问题（`Speak('', purge)` / `Pause()` 在异步模式下不可靠）。
-- 语速 `rate=10`（SAPI 范围 -10..10，上限），满足「速度最快」。
-- 依赖 `win32com` + `pythoncom`（pywin32）；缺失时 `speak` 返回 False（安全降级，daemon 不崩溃）。
-- 子进程内 `pythoncom.CoInitialize()` 后 `Dispatch("SAPI.SpVoice")`（避免「尚未调用 CoInitialize」）。
+**后端按平台分发**（v2.7，`_TTS_AVAILABLE` 标记任一后端可用）：
+
+| 平台 | 后端 | 语音 | 语速 |
+|---|---|---|---|
+| Windows | SAPI 子进程（win32com） | `Microsoft Huihui Desktop` | `rate=10`（SAPI -10..10 上限） |
+| macOS | 系统自带 `say` 命令子进程 | `Meijia`（美嘉；不可用时依次回退 `Tingting`、系统默认语音；可用 `MONOMEWB_SAY_VOICE` 覆盖） | `-r 600`（= 默认 260 的约 2.3 倍，听感折中值；`say` 实际饱和上限是 900，900 实听偏赶。可用 `MONOMEWB_SAY_RATE` 覆盖） |
+
+- **macOS 语音必须运行时探测（v2.8）**：`say -v '?'` 的列表里**不包含**按需下载的中文语音（美嘉/婷婷都不会列出），而 `say -v <不存在的名字>` **不报错**（exit 0），只会生成一个约 512 字节的空音频。因此仅在代码里写死语音名不够：必须试合成一次、按产物大小判断（正常单字音频 > 4KB）。探测结果进程内缓存，仅首次朗读付一次开销。
+
+- **朗读走独立子进程**：每次 `speak` 启动一个子进程，停止 = kill 该子进程。这样「停止朗读」100% 可靠，且避免 SAPI 跨线程 COM marshaling 问题（`Speak('', purge)` / `Pause()` 在异步模式下不可靠）。
+- Windows 子进程内 `pythoncom.CoInitialize()` 后 `Dispatch("SAPI.SpVoice")`（避免「尚未调用 CoInitialize」）。
+- macOS 直接拉起 `/usr/bin/say`（文本走 stdin，避免命令行长度与转义问题）；`say` 是系统内置离线合成，零依赖、零网络，与 SAPI 定位一致。
+- 后端依赖缺失时 `speak` 返回 False（安全降级，daemon 不崩溃）。
 
 ### 12.5 daemon 集成
 
@@ -665,11 +734,18 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
   慢闪/呼吸与 grid 完全同步同相，两块硬件是同一套语言；空列 = 灭 0。
   （v2.4 曾短暂改为静态三档常亮，同日被取代：用户要的"不烦"是与 grid
   一致的可预期变化，而非静止。）
-- **亮游标** = 焦点段**中间 2 颗** 15 满亮常亮（盖在段动画之上；
-  v2.0：原为 4 颗全亮，会盖住段显示；现在两侧 2 颗保留段动画，
-  焦点与任务状态同时可见）；转动旋钮 0 移动焦点
-  （增量累积制，满 16 delta 步进一格，环绕）；按下旋钮 0 = 切入焦点列会话
-  （等价 grid 按列 select）；焦点列是空列 = 新建任务（等价 grid 空列 y0~3）。
+- **与 grid 严格同源（v2.13）**：状态取 `grid.effective_state(task)` 而非
+  `task.state`——否则暂停任务（grid 显示 QUEUED 弱静态）和空闲宽限期
+  （grid 仍按 THINKING）会和 grid 不一致。
+- **选中列标记（v2.13）**：选中段的**中间 2 颗**（k=1/k=2）= 15 恒亮，
+  与 grid 3.6 的 y=1/y=2 完全一致，两块硬件指出同一列。
+- **亮游标** = 焦点段**两端 2 颗**（k=0/k=3）15 满亮常亮；v2.13 起从中间 2 颗
+  移到两端，因为中间 2 颗已被选中列标记占用（语义冲突）。
+  焦点段同时被选中 → 该段 4 颗全亮 15。焦点与任务状态仍同时可见
+  （中间 2 颗在非选中段保留段动画）。
+  转动旋钮 0 移动焦点（增量累积制，满 16 delta 步进一格，环绕）；
+  按下旋钮 0 = 切入焦点列会话（等价 grid 按列 select）；
+  焦点列是空列 = 新建任务（等价 grid 空列 y0~3）。
 - grid 按列 select 时巡航焦点跟随（`CruiseController.sync_focus`）。
 - 巡航数据来源 = daemon 已有的 `store.tasks`（无需额外 CDP）；按下才走 CDP（后台 worker）。
 
@@ -744,6 +820,18 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
   `apply_delta`（语义不变：控制器内部本来就按累积量循环步进）；press 事件
   一帧最多认一次（与 400ms 防抖叠加）。
 
+### 14.10 热插拔与端口保活（v2.13）
+
+- **热插拔**：daemon 启动时连不上 arc 不再"永久跳过"。主循环每
+  `MONOMEWB_ARC_RETRY_INTERVAL`（默认 5s）重试一次发现与连接，成功后自动
+  接管四个环并打印 `arc 已连接`。发现用短超时（0.35s，回环 UDP 通常 <10ms），
+  避免拖慢渲染；重复失败只在首次打印一行日志。
+- **端口保活**：与 grid 同源问题——`/sys/port` 注册会被设备重枚举 / serialoscd
+  重启 / 其他客户端覆盖，失效后**环照常能画（发送不需要注册）但旋钮事件被丢弃**。
+  每 `MONOMEWB_PORT_ASSERT_INTERVAL`（10s）随 grid 一起重发 `/sys/port` + `/sys/prefix`。
+- **重连清场**：新连接建立后先 `ring/all 0` 清环并排空积压的 enc 事件，
+  避免上一段会话的残留亮度与历史转动累积。
+
 ## 9. 变更记录
 
 | 版本 | 日期 | 说明 |
@@ -782,3 +870,12 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 2.4 | 2026-10-13 | **巡航环段显示改静态三档常亮**（14.3）：用户反馈逐状态动画"一会儿亮一会儿灭"既烦又不清晰。改为活跃（THINKING/WORKING/BLOCKED）=常亮 10 全环同步点亮、有任务不活跃（QUEUED/DONE/ERROR）=低亮 3、空段=灭 0；焦点游标保持中间 2 颗满亮 15（比活跃档高一档保持可见） |
 | 2.5 | 2026-10-13 | **巡航环段改为逐点镜像 grid 状态区**（14.3，取代同日 v2.4）：段 seg 第 k 颗 LED = `grid.status_brightness(state, k, seg, t)`，水波/随机亮灭/跑马灯/慢闪/呼吸与 grid 完全同步同相——用户澄清"不烦"的标准是"与 grid 一致的可预期变化"而非静止；焦点游标仍盖中间 2 颗满亮 15；`segment_level`/静态档位常量移除 |
 | 2.6 | 2026-10-13 | **修复 ring 3 子 agent 监视"无子 agent 却全亮"**（14.6）：三重 bug——①工具名子串匹配把 TaskCreate/TaskUpdate 等任务清单工具误判为子 agent（实测一个会话 57 个）；②结束记录类型实为 `function_call_result`（非 function_call_output）从未配上对；③配对字段实为驼峰 `callId`（非 call_id）。后果：误判记录全部卡 running、追光铺满整环。修复：工具名精确匹配 + 真实格式配对 + **只显示正在运行的子 agent**（done/error 不占段，无运行=整环灭）；真实 transcript 验证误判会话归零 |
+| 2.7 | 2026-10-17 | **macOS 兼容**：①朗读后端按平台分发——macOS 用系统自带 `say`（婷婷离线中文语音，子进程+stdin，kill 停止），Windows 保持 SAPI，`_SAPI_AVAILABLE` 泛化为 `_TTS_AVAILABLE`；②`websocket-client` 依赖解除 win32 限制（CDP 跨平台通用，DOM 选择器与 Electron 版本绑定而非 OS）；③`install_hooks.sh` 跨平台（自动探测 `.venv/bin/python` 与 `.venv/Scripts/python.exe`，去掉 `pwd -W`）；④新增 macOS 启动脚本组（`*.command` + LaunchAgent 自启，替代 `.bat`）；tray（pystray）在 macOS 走菜单栏，代码无需改动 |
+| 2.8 | 2026-10-17 | **macOS 朗读改美嘉 + 语速拉满**（12.4）：①默认语音 `Tingting`→`Meijia`（美嘉，用户偏好），并加**运行时可用性探测**——`say -v '?'` 不列出按需下载的中文语音、`say -v <未知名>` 又 exit 0 只生成 512 字节空音频，故必须试合成并按产物大小判定；不可用时依次回退 Tingting、系统默认。②语速 `-r 260`→`900`（实测 `say` 上限：900 与 1200 输出等长，已饱和；260→900 约快 3 倍） |
+| 2.9 | 2026-10-17 | **修复 grid 按键全部无反应**（4.2/12.5）：根因是 serialosc-device 的按键目标端口注册（`/sys/port`）并非永久——设备重枚举、serialoscd 重启或其他客户端后注册都会覆盖它；失效后 **LED 仍正常（发送不需要注册）但按键被静默丢弃**，症状极具误导性。修复：`MonomeConnection.reassert_port()` + 主循环每 10s（`MONOMEWB_PORT_ASSERT_INTERVAL`）重发注册。同时 CDP 熔断冷却 8s→3s（WorkBuddy 重启后快速恢复） |
+| 2.10 | 2026-10-17 | **朗读语速回调 900→600**（12.4）：900 是 `say` 的饱和上限，实听偏赶（信息密度过高、听着累）。600 为约 2.3 倍速，兼顾效率与可听性（用户选定）。语音仍为美嘉 |
+| 2.11 | 2026-10-17 | **修复幽灵按键（自动新建任务 + 自动开语音）**（7.9）：症状精确对应「空列 y=5 的 voice_new」，成因是 serialosc 事件重放 / 老 grid 串口噪声**成串涌入**，而 daemon 每帧只取 1 条事件，把一串噪声摊成十几帧当"人类连点"逐条执行。新增 `KeyGate` 三层过滤：成串短路（≥3 条 / 间隔 <25ms 整串丢弃）、`/sys/port` 重发后 300ms 静默窗、同键 200ms 去抖；`MonomeConnection.poll_keys()` 改为一次取空缓冲并带到达时刻（成串检测的前提）；丢弃事件写 `monomewb-keys.log` 取证 |
+| 2.12 | 2026-10-17 | **选中列标记**（3.6）：`Task` 新增 `selected`（bool），由 CDP `list_conversations()` 的 `selected` 同步进状态文件；渲染时选中列状态区中间两格（`y=1`/`y=2`）恒亮 15，用来标示「当前 WorkBuddy 侧边栏选中的是哪一个任务」。按列切换会话时做乐观更新（立刻亮），随后 CDP 同步纠偏；`merge_sessions` 把选中变化计入 changed，保证状态文件即时落盘 |
+| 2.13 | 2026-10-18 | **修复 arc 与 grid 不同步**（14.3/14.10）：①**热插拔**——daemon 原来只在启动时探测一次 arc，启动时没插就永久跳过（本次实测日志从未出现 `arc 已连接`），改为每 5s 重试；②**状态同源**——ring 0 改用 `effective_state`（原先直接用 `task.state`，暂停/空闲宽限期与 grid 不一致）；③**选中标记**——选中段中间 2 颗恒亮 15（与 grid 3.6 一致），焦点游标因此从中间 2 颗移到**两端 2 颗**避免语义冲突；④**端口保活**——`/sys/port` 与 `/sys/prefix` 每 10s 重发，防旋钮事件静默丢失 |
+| 2.14 | 2026-10-18 | **修复「grid/arc 控制 WorkBuddy 失效」**（11.3）：根因是 `urllib` 读系统代理——macOS 系统代理为 `127.0.0.1:3213` 且例外列表不含回环地址，终端进程有 `http_proxy` 环境变量而 launchd 启动的 daemon 没有，于是**同一脚本终端 20/20 成功、daemon 每次 `Remote end closed connection without response`**，daemon 卡在「CDP 熔断冷却中」。修复：`/json` 探测与 target 枚举改用 `http.client` 直连回环（彻底不碰代理），target id 缓存 60s（多数调用不再打 HTTP），连接失败清缓存重试一次；daemon 的会话同步不再用吞异常的 `sync_from_cdp`，改为直接调 `list_conversations` 并按 30s 限流打印真实错误（此前 CDP 挂掉时日志毫无线索） |
+| 2.15 | 2026-10-18 | **修复水波纹帧率低（macOS 10.9fps）**（3.5）：①加帧率诊断（每 10s 打印 fps / 帧耗时 / 渲染+发送 / 睡眠超时）后实测 **10.9 fps / 目标 30**，帧耗时仅 15ms 但 **`sleep` 超出 58ms/帧**——launchd 启动的后台进程被内核 **timer coalescing** 合并定时器（终端里同代码只超 3~4ms）；`NSProcessInfo.beginActivity` 的 assertion 已注册（`pmset` 可见）仍无效，QoS 提到 USER_INTERACTIVE 也无效，只有忙等能打满。②主循环改自适应等待：默认 sleep + EMA 动态补偿系统超时；检测到单次超时 >20ms 自动切忙等并在日志提示；LaunchAgent 加 `ProcessType=Interactive` 从源头解除限制。③**grid/arc 事件 socket 改 `setblocking(False)`**——原来 `settimeout(0.005)` 让每帧排空固定白等 5ms×2，帧耗时 17.4ms 中只有 0.6ms 是真正渲染+发送。修复后帧耗时 5.2ms、帧率 **30.0fps** |

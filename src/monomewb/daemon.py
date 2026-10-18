@@ -24,7 +24,7 @@ import time
 
 from .model import Task, TaskState
 from .grid import GridState
-from .keys import KeyEvent, InteractionMapper, to_cols, windowed
+from .keys import KeyEvent, InteractionMapper, KeyGate, to_cols, windowed
 from .state import StateFile, StateStore
 from .interactive import MonomeConnection
 from .arc import (
@@ -33,12 +33,12 @@ from .arc import (
     render_scroll_ring, render_approval_ring, render_subagent_ring,
 )
 from .session_switch import (
-    switch_to, new_conversation, extract_session_id, CdpError,
+    switch_to, new_conversation, extract_session_id, CdpError, list_conversations,
     stop_current, voice_input, send_message,
     voice_input_new, send_message_new,
     scroll_chat, scroll_chat_bottom, read_view_state, click_approval,
 )
-from .session_sync import sync_from_cdp
+from .session_sync import sync_from_cdp, merge_sessions, mark_selected
 from .subagents import get_subagent_statuses
 from .tts import speak, stop, is_speaking, get_latest_answer
 
@@ -51,17 +51,39 @@ POLL_INTERVAL = float(os.environ.get("MONOMEWB_POLL_INTERVAL", "0.1"))
 # 30fps 下每帧 33ms，serialosc OSC 流量约 60 msg/s（每帧 2 个 quad map），实测无压力。
 # 若设备卡顿可下调：set MONOMEWB_FPS=20
 FPS = float(os.environ.get("MONOMEWB_FPS", "30"))
-# CDP 会话同步间隔（秒）：太低频看不到新会话，太高频增加 CDP 开销
-SESSION_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_SESSION_SYNC_INTERVAL", "5.0"))
+# CDP 会话同步间隔（秒）：太低频看不到新会话，太高频增加 CDP 开销。
+# v2.12 起从 5s 收到 2s——这个周期同时决定「选中列标记」跟随侧边栏切换的速度，
+# 5s 会让用户在 UI 里切了会话后 grid 标记明显滞后（读一次约几十毫秒，后台 worker 无压力）。
+SESSION_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_SESSION_SYNC_INTERVAL", "2.0"))
 # arc ring 1/2/3 视图状态轮询间隔（秒）：滚动位置/审批卡片/子 agent
 VIEW_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_VIEW_SYNC_INTERVAL", "2.0"))
+# arc 热插拔重试间隔（秒）：启动时没插 arc 也能后来接上（v2.13）。
+# 发现超时取短值：本地回环 UDP 通常 <10ms 应答，超时太长会拖慢渲染主循环。
+ARC_RETRY_INTERVAL = float(os.environ.get("MONOMEWB_ARC_RETRY_INTERVAL", "5.0"))
+ARC_DISCOVER_TIMEOUT = float(os.environ.get("MONOMEWB_ARC_DISCOVER_TIMEOUT", "0.35"))
+# /sys/port 重声明间隔（秒）：serialosc 的按键端口注册会被设备重枚举、
+# serialoscd 重启或其他客户端抢占而失效（LED 仍正常 → 症状是「灯亮但按键全无反应」）。
+# 定期重发，几秒内自愈。
+PORT_ASSERT_INTERVAL = float(
+    os.environ.get("MONOMEWB_PORT_ASSERT_INTERVAL", "10.0")
+)
+# /sys/port 重发后的输入静默窗（v2.11）：端口注册会触发 serialosc 重放积压事件，
+# 窗口内到达的事件一律丢弃（否则会变成"幽灵按键"——自动新建任务、自动开语音）。
+PORT_ASSERT_SILENCE_SEC = float(
+    os.environ.get("MONOMEWB_PORT_ASSERT_SILENCE_SEC", "0.3")
+)
+# 被丢弃的异常按键记到单独文件，方便下次取证（正常按键不写，保持安静）。
+KEY_LOG_PATH = os.environ.get(
+    "MONOMEWB_KEY_LOG", os.path.expanduser("~/.workbuddy/logs/monomewb-keys.log")
+)
 
 # 日志文件路径：daemon 自己接管 stdout 写文件，不依赖外部重定向。
 # 这样无论前台/后台/脱离式启动，日志句柄都由 daemon 进程持有，稳定不失效。
+# 默认放 ~/.workbuddy/logs：不能用 __file__ 相对定位——非 editable 安装时
+# __file__ 在 .venv/lib/site-packages 里，日志会散落到 venv 内部不可见。
 LOG_PATH = os.environ.get(
     "MONOMEWB_LOG",
-    os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))), "daemon.log"),
+    os.path.expanduser("~/.workbuddy/logs/monomewb-daemon.log"),
 )
 
 
@@ -73,6 +95,9 @@ def _install_file_logging() -> None:
     并让 print 优先写文件、原始 stdout 失败时静默，从根本上免疫该问题。
     """
     try:
+        log_dir = os.path.dirname(LOG_PATH)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         log_fh = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
     except OSError:
         return  # 日志文件不可写则放弃接管，保持默认行为
@@ -107,6 +132,20 @@ def _install_file_logging() -> None:
     global _log_fh
     _log_fh = log_fh
 
+
+
+def _log_dropped_keys(dropped: list[tuple[KeyEvent, str]]) -> None:
+    """把被过滤掉的异常按键写进取证日志（best-effort，失败不影响主循环）。"""
+    if not dropped:
+        return
+    try:
+        os.makedirs(os.path.dirname(KEY_LOG_PATH), exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(KEY_LOG_PATH, "a", encoding="utf-8") as fh:
+            for ev, reason in dropped:
+                fh.write(f"{stamp} x={ev.x} y={ev.y} s={ev.state} drop={reason}\n")
+    except OSError:
+        pass
 
 
 def apply_key_action(
@@ -149,7 +188,7 @@ def handle_speak(task: Task) -> tuple[bool, str]:
     """处理 speak 动作：toggle 朗读该任务对应会话的最新回答。
 
     正在朗读 → 停止；否则提取文本并开始朗读。
-    返回 (是否成功, 说明)。无 session_id / 无文本 / SAPI 不可用时安全降级。
+    返回 (是否成功, 说明)。无 session_id / 无文本 / 朗读后端不可用时安全降级。
     """
     session_id = extract_session_id(task.id)
     if session_id is None:
@@ -339,11 +378,72 @@ def _check_done_sound(tasks: list[Task], last_states: dict[str, TaskState]) -> N
         last_states[t.id] = t.state
 
 
+def _prevent_app_nap() -> None:
+    """macOS：抑制 App Nap（v2.15）。
+
+    launchd 启动的后台 Python 进程符合 App Nap 条件，系统会把 `time.sleep`
+    合并到 ~100ms 级的定时器精度——实测 30fps 目标只跑出 10.9fps，
+    水波纹看起来一卡一卡的（Windows 上没这个机制，所以 PC 体验更顺）。
+    用 NSProcessInfo 声明一个 latency-critical 的用户活动即可保持高精度计时。
+    非 macOS / 无 pyobjc 时静默跳过。
+    """
+    try:
+        from Foundation import (  # type: ignore
+            NSProcessInfo,
+            NSActivityUserInitiated,
+            NSActivityLatencyCritical,
+        )
+    except Exception:  # noqa: BLE001 - 非 macOS 或无 pyobjc
+        return
+    try:
+        info = NSProcessInfo.processInfo()
+        # token 必须被持有，否则活动会随对象回收而结束
+        globals()["_NAP_ACTIVITY"] = info.beginActivityWithOptions_reason_(
+            NSActivityUserInitiated | NSActivityLatencyCritical,
+            "monomewb: 30fps LED animation",
+        )
+        print("[daemon] 已抑制 App Nap（保持 30fps 定时精度）", flush=True)
+    except Exception as e:  # noqa: BLE001 - 失败不影响主功能
+        print(f"[daemon] App Nap 抑制失败（忽略）: {e}", flush=True)
+
+
+def _raise_thread_qos() -> None:
+    """macOS：把主线程 QoS 提到 USER_INTERACTIVE（v2.15）。
+
+    launchd 启动的后台进程默认 QoS 较低，内核会对它的定时器做 **timer
+    coalescing**（把多次唤醒合并到同一个时间点）。实测：daemon 里
+    `time.sleep(17.8ms)` 实际睡了 ~76ms → 30fps 目标只跑出 10.9fps，
+    水波纹明显一卡一卡；而同一份代码在终端里跑，sleep 只超出 3~4ms。
+    App Nap 抑制（NSProcessInfo.beginActivity）不足以解决，必须提 QoS。
+
+    非 macOS 或调用失败时静默跳过（Windows 无此机制，本来就不受影响）。
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.dylib", use_errno=True)
+        QOS_CLASS_USER_INTERACTIVE = 0x21
+        fn = libc.pthread_set_qos_class_self_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        rc = fn(QOS_CLASS_USER_INTERACTIVE, 0)
+        if rc == 0:
+            print("[daemon] 已将线程 QoS 提到 USER_INTERACTIVE", flush=True)
+        else:
+            print(f"[daemon] QoS 提升返回 {rc}（忽略）", flush=True)
+    except Exception as e:  # noqa: BLE001 - 非 macOS / 调用失败都不影响主功能
+        print(f"[daemon] QoS 提升失败（忽略）: {e}", flush=True)
+
+
 def run() -> None:
     _install_file_logging()
+    _prevent_app_nap()
+    _raise_thread_qos()
     store = StateStore(STATE_PATH)
     grid = GridState()
     mapper = InteractionMapper()
+    # 幽灵按键过滤（v2.11）：成串噪声 / 注册后重放 / 同键抖动
+    gate = KeyGate()
     conn: MonomeConnection | None = None
 
     # CDP 后台 worker：所有 CDP 操作（会话同步、切会话/语音/发送/停止/新建）
@@ -375,7 +475,7 @@ def run() -> None:
         conn.connect()
         print(
             f"[daemon] 设备已连接: {conn.dev_id} {conn.dev_type} "
-            f"dev_port={conn.dev_port}",
+            f"dev_port={conn.dev_port} listen_port={conn.listen_port}",
             flush=True,
         )
     except Exception as e:  # noqa: BLE001 - 设备缺失不应终止 daemon
@@ -399,27 +499,41 @@ def run() -> None:
         step=int(os.environ.get("MONOMEWB_ARC_WINDOW_STEP", "16"))
     )
     subagent_statuses: list[str] = []  # ring 3：焦点会话的子 agent 状态（worker 线程填）
-    try:
-        arc = ArcConnection()
-        arc.connect()
-        arc.clear()
-        while arc.poll_enc() is not None:  # 丢弃积压旋钮事件
-            pass
-        print(
-            f"[daemon] arc 已连接: {arc.dev_id} {arc.dev_type} "
-            f"dev_port={arc.dev_port}",
-            flush=True,
-        )
-    except Exception as e:  # noqa: BLE001 - arc 是可选设备
-        arc = None
-        print(f"[daemon] 未发现 arc（可选，跳过巡航环）: {e}", flush=True)
+    arc_retry_logged = False  # 首次失败打印一行即可，之后静默重试
+
+    def try_connect_arc() -> None:
+        """连接 arc（可重复调用，供启动与热插拔重试共用）。
+
+        v2.13：原来只在启动时试一次——启动时没插 arc 就永远跳过，
+        之后插上也不接管（表现为「arc 没跟 grid 同步」甚至全灭）。
+        发现用短超时，避免拖慢 30fps 渲染主循环。
+        """
+        nonlocal arc, arc_retry_logged
+        try:
+            a = ArcConnection()
+            a.connect(discover_timeout=ARC_DISCOVER_TIMEOUT)
+            a.clear()  # 清掉上一段会话的残留亮度
+            while a.poll_enc() is not None:  # 丢弃积压旋钮事件
+                pass
+            arc = a
+            arc_retry_logged = False
+            print(
+                f"[daemon] arc 已连接: {a.dev_id} {a.dev_type} dev_port={a.dev_port}",
+                flush=True,
+            )
+        except Exception as e:  # noqa: BLE001 - arc 是可选设备
+            arc = None
+            if not arc_retry_logged:
+                arc_retry_logged = True
+                print(f"[daemon] 未发现 arc（每 {ARC_RETRY_INTERVAL:.0f}s 重试）: {e}",
+                      flush=True)
+
+    try_connect_arc()
 
     # 连接后清空 serialosc 积压的旧按键事件（这些是上一个 daemon 期间按的键，
     # 会转发给新注册的端口，若不清空会在启动时重放、污染状态）
     if conn is not None:
-        drained = 0
-        while conn.poll_key() is not None:
-            drained += 1
+        drained = len(conn.poll_keys(max_n=512))
         if drained:
             print(f"[daemon] 丢弃 {drained} 条积压按键事件", flush=True)
 
@@ -456,10 +570,9 @@ def run() -> None:
             # ring 3 子 agent 监视：焦点会话的子 agent 状态段
             try:
                 rt = t if t is not None else time.monotonic()
-                col_states = [
-                    c.state if c is not None else None for c in to_cols(view)
-                ]
-                arc.send_ring(0, render_cruise_ring(col_states, cruise.focus, rt))
+                # v2.13：直接传任务（而非 TaskState），让 arc 用同一个
+                # effective_state + 选中标记，与 grid 渲染严格同源。
+                arc.send_ring(0, render_cruise_ring(to_cols(view), cruise.focus, rt))
                 arc.send_ring(
                     1, render_scroll_ring(scroller.fraction, scroller.span, rt)
                 )
@@ -470,14 +583,29 @@ def run() -> None:
             except Exception:  # noqa: BLE001 - arc 发送失败不崩溃（如拔除）
                 pass
 
+    cdp_diag_at = 0.0  # CDP 失败诊断日志限流（30s 一条，避免刷屏）
+
     def refresh_sessions() -> None:
         """从 CDP 读全部会话并合并进状态文件（显示所有会话）。
 
         合并前先重读状态文件（拿到 hook/MCP 的最新写入），避免覆盖并发更新。
-        合并保留非 hook 任务 + 现有会话任务的状态；新增会话占位为 THINKING。
+        合并保留非 hook 任务 + 现有会话任务的状态；新增会话占位为 QUEUED。
+
+        v2.14：不再用 sync_from_cdp（它把 CdpError 吞成"无变化"，
+        导致 CDP 挂掉时日志里一条线索都没有，只能靠猜）。这里直接调用
+        list_conversations，失败时按 30s 限流打印真实原因。
         """
+        nonlocal cdp_diag_at
         latest = StateFile(STATE_PATH).read()
-        merged, changed = sync_from_cdp(latest)
+        try:
+            sessions = list_conversations()
+        except CdpError as e:
+            now = time.monotonic()
+            if now - cdp_diag_at > 30.0:
+                cdp_diag_at = now
+                print(f"[daemon] CDP 会话同步失败（按键/同步暂停）: {e}", flush=True)
+            return
+        merged, changed = merge_sessions(latest, sessions)
         if changed:
             StateFile(STATE_PATH).write(merged)
             store.last_hash = None  # 强制下一轮重新读取
@@ -526,7 +654,28 @@ def run() -> None:
     last_log_n = None
     last_sync = 0.0
     last_view_sync = 0.0
+    last_port_assert = 0.0
+    last_arc_retry = 0.0
+    last_drop_log = 0.0  # 异常按键日志限流（避免噪声持续时刷屏）
     last_states: dict[str, TaskState] = {}  # 任务状态快照，检测 working→queued
+    # 帧率诊断（v2.15）：实测 fps 与每帧耗时，用于判断「水波纹不流畅」是
+    # 目标帧率太低，还是主循环里某段（渲染/OSC 发送/IO）把时间吃掉了。
+    stat_start = time.monotonic()
+    stat_frames = 0
+    stat_cost = 0.0
+    stat_send = 0.0
+    stat_sleep_over = 0.0
+    # 帧间隔等待策略（v2.15）：终端/前台进程 sleep 精度正常（超出 1~5ms），
+    # 但 launchd 启动的后台进程会被内核 timer coalescing 合并定时器，
+    # 实测请求 17.8ms 实际睡 ~76ms → 30fps 掉到 10.9fps（水波纹一卡一卡）。
+    # 一旦检测到明显超时就切忙等，宁可吃一点 CPU 也要保住流畅度。
+    # MONOMEWB_BUSY_WAIT=auto(默认) | on(强制忙等) | off(禁止忙等)
+    SLEEP_BROKEN_THRESHOLD = float(
+        os.environ.get("MONOMEWB_SLEEP_BROKEN_MS", "20")
+    ) / 1000.0
+    _busy_setting = os.environ.get("MONOMEWB_BUSY_WAIT", "auto")
+    _sleep_broken = _busy_setting == "on"
+    _sleep_comp = 0.0  # sleep 系统性超时的滑动平均补偿
 
     try:
         while True:
@@ -556,8 +705,33 @@ def run() -> None:
                 if cdp_q.qsize() < 3:
                     submit_cdp("view-sync", refresh_view_state)
 
+            # 1.7 定期重声明按键端口（/sys/port 保活）。
+            # serialosc 的端口注册会被设备重枚举 / serialoscd 重启 / 其他客户端
+            # 后注册覆盖，失效后按键静默丢弃但 LED 照常 → 「灯正常、按键全无反应」。
+            if (
+                conn is not None
+                and frame_start - last_port_assert >= PORT_ASSERT_INTERVAL
+            ):
+                last_port_assert = frame_start
+                conn.reassert_port()
+                if arc is not None:
+                    # arc 同一套机制：注册失效后环还能画、旋钮事件被静默丢弃（SPEC 14.10）
+                    try:
+                        arc.reassert_port()
+                    except Exception:  # noqa: BLE001 - 拔除等异常不影响主链路
+                        pass
+                # 注册会触发 serialosc 重放积压事件：之后一小段时间静默（SPEC 7.9）
+                gate.silence_for(frame_start, PORT_ASSERT_SILENCE_SEC)
+
+            # 1.8 arc 热插拔：未连接时定期重试（v2.13，启动时没插也能后来接上）
+            if arc is None and frame_start - last_arc_retry >= ARC_RETRY_INTERVAL:
+                last_arc_retry = frame_start
+                try_connect_arc()
+
             # 2. 按帧率渲染（含动画）并推送
+            _t_render = time.monotonic()
             render_and_send(frame_start)
+            stat_send += time.monotonic() - _t_render
 
             # 3. 轮询按键（仅设备已连接时）
             in_grace = frame_start < input_ignore_until
@@ -568,12 +742,35 @@ def run() -> None:
                 )
                 grace_dropped = 0
             if conn is not None:
-                ev = conn.poll_key()
-                if ev is not None and in_grace:
-                    grace_dropped += 1
-                    ev = None
-                if ev is not None:
-                    x, y, s = ev
+                # 批量取事件（成串噪声检测的前提）→ KeyGate 过滤幽灵按键（SPEC 7.9）
+                items: list[tuple[float, KeyEvent]] = []
+                invalid = 0
+                for t_ev, bx, by, bs in conn.poll_keys():
+                    try:
+                        items.append((t_ev, KeyEvent(x=bx, y=by, state=bs)))
+                    except ValueError:
+                        invalid += 1  # 噪声可能给出越界坐标
+                decisions = gate.filter_batch(items)
+                dropped = [(ev, r) for ev, r in decisions if r]
+                if dropped or invalid:
+                    _log_dropped_keys(dropped)
+                    if frame_start - last_drop_log >= 2.0:
+                        last_drop_log = frame_start
+                        print(
+                            f"[daemon] 过滤异常按键 {len(dropped) + invalid} 条"
+                            f"（burst={sum(1 for _e, r in dropped if r == 'burst')},"
+                            f" post_assert={sum(1 for _e, r in dropped if r == 'post_assert')},"
+                            f" debounce={sum(1 for _e, r in dropped if r == 'debounce')},"
+                            f" invalid={invalid}）",
+                            flush=True,
+                        )
+                for ev, reason in decisions:
+                    if reason:
+                        continue
+                    x, y, s = ev.x, ev.y, ev.state
+                    if in_grace:
+                        grace_dropped += 1
+                        continue
                     if s == 1:  # 只处理按下
                         key = KeyEvent(x=x, y=y, state=s)
                         # 按键列号相对当前窗口（与渲染视图一致）
@@ -605,8 +802,16 @@ def run() -> None:
                         if task is None:
                             continue
                         if action == "select":
-                            # 切换会话：不改任务状态，不回写状态文件（CDP → 后台 worker）
+                            # 切换会话：不改任务状态，但要更新「选中列标记」（SPEC 3.6）。
+                            # 先做本地乐观更新——CDP 往返几百毫秒，等同步回来才亮会明显滞后；
+                            # 真实值由下一轮 session-sync 按侧边栏 DOM 纠偏。
                             cruise.sync_focus(x)  # 巡航焦点跟随 grid 选择
+                            if mark_selected(store.tasks, task.id):
+                                StateFile(STATE_PATH).write(store.tasks)
+                                store.last_hash = None
+                                render_and_send()
+                            last_sync = 0.0  # 立刻拉一次真实会话状态（不必等 5s 周期）
+
                             def job(task=task, x=x):
                                 ok, msg = handle_select(task)
                                 print(
@@ -792,7 +997,48 @@ def run() -> None:
             elapsed = time.monotonic() - frame_start
             remaining = frame_interval - elapsed
             if remaining > 0:
-                time.sleep(remaining)
+                _t_sleep = time.monotonic()
+                if _sleep_broken:
+                    # 系统定时器精度不足：忙等补足（保证 30fps，代价是单核 CPU）
+                    _deadline = frame_start + frame_interval
+                    while time.monotonic() < _deadline:
+                        pass
+                else:
+                    # 动态补偿 sleep 的系统性超时（macOS 上稳定多睡 3~4ms，
+                    # 不补偿的话 30fps 只能跑到 26.7fps）
+                    _req = remaining - _sleep_comp
+                    if _req > 0:
+                        time.sleep(_req)
+                    _over = (time.monotonic() - _t_sleep) - _req
+                    stat_sleep_over += _over
+                    _sleep_comp = _sleep_comp * 0.85 + _over * 0.15
+                    # 一次明显超时即判定精度不足（正常应为 1~5ms）
+                    if _over > SLEEP_BROKEN_THRESHOLD and _busy_setting != "off":
+                        _sleep_broken = True
+                        print(
+                            f"[daemon] 系统定时器精度不足（睡眠超出 {_over * 1000:.0f}ms，"
+                            f"通常由 App Nap 合并定时器导致），已切换为忙等以保证帧率",
+                            flush=True,
+                        )
+
+            # 帧率诊断：每 10s 一行，用于定位「水波纹不够流畅」
+            stat_frames += 1
+            stat_cost += elapsed
+            _now_stat = time.monotonic()
+            if _now_stat - stat_start >= 10.0:
+                span = _now_stat - stat_start
+                print(
+                    f"[daemon] 帧率 {stat_frames / span:.1f} fps（目标 {FPS:.0f}），"
+                    f"帧耗时 {stat_cost / stat_frames * 1000:.1f} ms"
+                    f"（渲染+发送 {stat_send / stat_frames * 1000:.1f} ms），"
+                    f"睡眠超时 {stat_sleep_over / stat_frames * 1000:.1f} ms/帧",
+                    flush=True,
+                )
+                stat_start = _now_stat
+                stat_frames = 0
+                stat_cost = 0.0
+                stat_send = 0.0
+                stat_sleep_over = 0.0
     except KeyboardInterrupt:
         pass
     finally:

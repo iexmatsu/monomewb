@@ -3,14 +3,19 @@
 # at THIS project's .venv, then print the remaining manual config snippets.
 #
 # Run once per machine after:  uv sync --extra dev
-# Usage (Git Bash):            bash install_hooks.sh
+# Usage (macOS / Git Bash):    bash install_hooks.sh
 set -euo pipefail
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -W | tr '\\' '/')"
-PY="$PROJECT_DIR/.venv/Scripts/python.exe"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Windows Git Bash: pwd prints POSIX path already usable by bash; keep as-is.
 
-if [ ! -f "$PY" ]; then
-  echo "[ERROR] venv python not found: $PY"
+# venv python: POSIX layout on macOS/Linux, Scripts layout on Windows.
+if [ -f "$PROJECT_DIR/.venv/bin/python" ]; then
+  PY="$PROJECT_DIR/.venv/bin/python"
+elif [ -f "$PROJECT_DIR/.venv/Scripts/python.exe" ]; then
+  PY="$PROJECT_DIR/.venv/Scripts/python.exe"
+else
+  echo "[ERROR] venv python not found in $PROJECT_DIR/.venv"
   echo "Run first:  uv sync --extra dev"
   exit 1
 fi
@@ -27,6 +32,7 @@ cat > "$HOOK_SH" <<EOF
 set -u
 exec "$PY" -m monomewb.hook_sync
 EOF
+chmod +x "$HOOK_SH"
 
 echo "[OK] wrote $HOOK_SH"
 echo "     -> $PY -m monomewb.hook_sync"

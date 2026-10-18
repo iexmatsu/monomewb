@@ -122,3 +122,93 @@ class InteractionMapper:
             return Action(kind="send", col=event.x)
         # 列级默认：select（切会话）
         return Action(kind="select", col=event.x)
+
+
+# ---------- 幽灵按键过滤（v2.11，SPEC 7.9）----------
+
+# 相邻事件到达间隔小于此值 → 视为同一串（人类最快连按也在 60ms 以上）
+BURST_GAP_SEC = 0.025
+# 一串里事件数达到此值 → 判为噪声/重放（25ms 内连按 3 次不可能发生）
+BURST_MIN_EVENTS = 3
+# 单帧（约 33ms）内事件数达到此值 → 整批判为噪声。
+# 即便个别包的到达间隔被 drain 抖动拉大，人手也不可能 33ms 内按出 6 次。
+BURST_FRAME_MIN_EVENTS = 6
+# 同一 (x, y, state) 的最小重复间隔：更近的重复当作抖动
+DEBOUNCE_SEC = 0.20
+
+
+class KeyGate:
+    """过滤 grid 的「幽灵按键」（SPEC 7.9）。
+
+    三种异常各对应一层过滤：
+
+    - ``burst``：串口噪声 / serialosc 事件重放在几十毫秒内涌入**成串**事件。
+      单帧只取一条会把一串噪声摊到十几帧，看起来就是"人类快速连点"。
+    - ``post_assert``：重发 `/sys/port` 后短时间窗内到达的事件——端口注册
+      本身会触发 serialosc 重放积压，这一段必须静默。
+    - ``debounce``：同一按键在极短时间内重复。
+
+    `filter_batch` 是纯函数式用法（输入带到达时刻的事件列表，输出判定），
+    便于单测；daemon 只需把一次 poll 到的事件批量喂进来。
+    """
+
+    def __init__(
+        self,
+        burst_gap: float = BURST_GAP_SEC,
+        burst_min: int = BURST_MIN_EVENTS,
+        burst_frame_min: int = BURST_FRAME_MIN_EVENTS,
+        debounce: float = DEBOUNCE_SEC,
+    ) -> None:
+        self.burst_gap = burst_gap
+        self.burst_min = burst_min
+        self.burst_frame_min = burst_frame_min
+        self.debounce = debounce
+        self._silence_until = 0.0
+        # 按键组合有限（16×8×2），不必担心无界增长
+        self._last_pass: dict[tuple[int, int, int], float] = {}
+
+    def silence_for(self, now: float, seconds: float) -> None:
+        """now 之后 seconds 内丢弃所有事件（用于 /sys/port 重发后的静默窗）。"""
+        self._silence_until = max(self._silence_until, now + seconds)
+
+    def filter_batch(
+        self, batch: list[tuple[float, KeyEvent]]
+    ) -> list[tuple[KeyEvent, str]]:
+        """对一批带到达时刻的事件做过滤，返回 [(事件, 丢弃原因)]。
+
+        丢弃原因为空字符串表示**放行**；否则为 ``burst`` / ``post_assert``
+        / ``debounce``。判定顺序：成串 → 静默窗 → 同键去抖。
+        """
+        n = len(batch)
+        reasons: list[str] = [""] * n
+
+        # 0. 单帧总量兜底：一帧内 6 条以上绝不可能是人类操作 → 整批丢弃
+        if n >= self.burst_frame_min:
+            return [(ev, "burst") for _t, ev in batch]
+
+        # 1. 成串短路：把相邻间隔 < burst_gap 的事件连成一组，够长就整组丢弃
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and batch[j][0] - batch[j - 1][0] < self.burst_gap:
+                j += 1
+            if j - i >= self.burst_min:
+                for k in range(i, j):
+                    reasons[k] = "burst"
+            i = j
+
+        # 2. 静默窗 + 3. 同键去抖
+        for idx, (t, ev) in enumerate(batch):
+            if reasons[idx]:
+                continue
+            if t < self._silence_until:
+                reasons[idx] = "post_assert"
+                continue
+            key = (ev.x, ev.y, ev.state)
+            last = self._last_pass.get(key)
+            if last is not None and t - last < self.debounce:
+                reasons[idx] = "debounce"
+                continue
+            self._last_pass[key] = t
+
+        return [(ev, reasons[idx]) for idx, (_t, ev) in enumerate(batch)]

@@ -143,6 +143,11 @@ _NEW_COL_MARKERS: dict[int, int] = {
 }
 
 
+# 选中列标记（v2.12，SPEC 3.6）：显示 WorkBuddy 侧边栏当前选中的会话在哪一列。
+# 状态区中间两格恒亮满亮——位置标记必须稳定，不能参与动画（否则和水波/跑马灯混在一起）。
+SELECT_BRIGHT = 15
+SELECT_MARK_ROWS = (1, 2)
+
 # 空闲宽限期（秒）：Stop/SessionStart 把「活跃状态」改为 QUEUED 后的一小段时间内，
 # 渲染仍按 THINKING 处理。见 effective_state 的说明。
 IDLE_GRACE = 1.5
@@ -226,6 +231,12 @@ class GridState:
             else:
                 for row in range(STATUS_ROWS):
                     self.levels[row][col] = _STATUS_BRIGHT[task.state]
+
+            # 选中列标记（SPEC 3.6）：状态区中间两格恒亮覆盖，
+            # 让「侧边栏现在选中的是哪个任务」在 grid 上一眼可辨。
+            if task.selected:
+                for row in SELECT_MARK_ROWS:
+                    self.levels[row][col] = SELECT_BRIGHT
 
         # 空列 = 新建任务输入区：只画语音/发送底标（低亮度），朗读/停止不亮（禁用）
         for col in range(WIDTH):

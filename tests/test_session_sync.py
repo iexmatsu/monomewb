@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from monomewb.model import Task, TaskState
-from monomewb.session_sync import merge_sessions
+from monomewb.session_sync import merge_sessions, mark_selected
 
 
 def _session(sid: str, title: str, running: bool = True, tag: str = "",
-             unread: bool = False) -> dict:
+             unread: bool = False, selected: bool = False) -> dict:
     # running 默认 True：模拟「会话仍在运行」的常规情形，
     # 不触发 CDP 纠偏（running=False 会把卡死的 WORKING/THINKING 纠为 QUEUED）
-    return {"id": sid, "title": title, "selected": False, "running": running,
+    return {"id": sid, "title": title, "selected": selected, "running": running,
             "tag": tag, "unread": unread}
 
 
@@ -158,3 +158,51 @@ def test_merge_filters_empty_id_sessions():
     sessions = [_session("", "无id"), _session("a", "会话A")]
     merged, _ = merge_sessions([], sessions)
     assert [t.id for t in merged] == ["hook:a"]
+
+
+# ---------- 选中标记（v2.12，SPEC 3.6）----------
+
+def test_merge_syncs_selected_flag_from_cdp():
+    existing = [
+        Task(id="hook:a", label="A", progress=0, state=TaskState.QUEUED),
+        Task(id="hook:b", label="B", progress=0, state=TaskState.QUEUED),
+    ]
+    sessions = [_session("a", "A"), _session("b", "B", selected=True)]
+    merged, changed = merge_sessions(existing, sessions)
+    assert changed is True
+    assert [t.selected for t in merged] == [False, True]
+
+
+def test_merge_selected_switch_alone_counts_as_changed():
+    # 状态/标题都没变，只有选中项从 a 切到 b —— 也必须算 changed，
+    # 否则不落盘，daemon 下一轮重读会把标记读回旧值。
+    existing = [
+        Task(id="hook:a", label="A", progress=0, state=TaskState.QUEUED, selected=True),
+        Task(id="hook:b", label="B", progress=0, state=TaskState.QUEUED),
+    ]
+    sessions = [_session("a", "A"), _session("b", "B", selected=True)]
+    merged, changed = merge_sessions(existing, sessions)
+    assert changed is True
+    assert [t.selected for t in merged] == [False, True]
+
+
+def test_merge_no_change_when_selected_already_matches():
+    existing = [
+        Task(id="hook:a", label="A", progress=0, state=TaskState.QUEUED, selected=True),
+    ]
+    sessions = [_session("a", "A", selected=True)]
+    merged, changed = merge_sessions(existing, sessions)
+    assert changed is False
+    assert merged[0].selected is True
+
+
+def test_mark_selected_is_exclusive_and_idempotent():
+    # 乐观更新：只允许一个选中项；重复标同一个不产生变化
+    tasks = [
+        Task(id="hook:a", label="A", progress=0, state=TaskState.QUEUED, selected=True),
+        Task(id="hook:b", label="B", progress=0, state=TaskState.QUEUED),
+        Task(id="t9", label="MCP任务", progress=0, state=TaskState.QUEUED),
+    ]
+    assert mark_selected(tasks, "hook:b") is True
+    assert [t.selected for t in tasks] == [False, True, False]
+    assert mark_selected(tasks, "hook:b") is False

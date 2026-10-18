@@ -28,7 +28,8 @@ def test_tasks_to_state_shape():
     t0 = state["tasks"][0]
     assert t0 == {"id": "t0", "label": "VO整理", "progress": 3,
                   "state": "done", "workspace": "vo库",
-                  "priority": 0, "paused": False, "idle_since": None}
+                  "priority": 0, "paused": False, "idle_since": None,
+                  "selected": False}
 
 
 def test_state_to_tasks_roundtrip():
@@ -208,3 +209,27 @@ def test_idle_since_missing_defaults_none():
            "workspace": "w", "priority": 0, "paused": False}
     back = state_to_tasks({"version": 1, "tasks": [raw]})[0]
     assert back.idle_since is None
+
+
+# ---------- selected 字段（v2.12，SPEC 3.6）----------
+
+def test_selected_roundtrip():
+    # 选中标记必须落盘并能读回（否则 daemon 每轮重读会被清掉）
+    tasks = [
+        Task(id="hook:a", label="A", progress=0, state=TaskState.QUEUED, selected=True),
+        Task(id="hook:b", label="B", progress=0, state=TaskState.QUEUED),
+    ]
+    state = tasks_to_state(tasks)
+    assert state["tasks"][0]["selected"] is True
+    assert state["tasks"][1]["selected"] is False
+    restored = state_to_tasks(state)
+    assert [t.selected for t in restored] == [True, False]
+
+
+def test_selected_missing_in_legacy_state_defaults_false():
+    # 旧状态文件没有 selected 字段 → 安全降级为 False，不抛异常
+    legacy = {"version": 1, "tasks": [
+        {"id": "t0", "label": "旧任务", "progress": 0, "state": "queued"},
+    ]}
+    restored = state_to_tasks(legacy)
+    assert restored[0].selected is False

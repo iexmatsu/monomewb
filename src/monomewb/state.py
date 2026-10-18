@@ -74,6 +74,7 @@ def tasks_to_state(tasks: list[Task]) -> dict:
                 "priority": t.priority,
                 "paused": t.paused,
                 "idle_since": t.idle_since,
+                "selected": t.selected,
             }
             for t in unique
         ],
@@ -100,6 +101,8 @@ def state_to_tasks(state: dict) -> list[Task]:
                 priority=int(raw.get("priority", 0)),
                 paused=bool(raw.get("paused", False)),
                 idle_since=_opt_float(raw.get("idle_since")),
+                # 缺字段的旧状态文件 → False（向后兼容，SPEC 3.6）
+                selected=bool(raw.get("selected", False)),
             )
         )
     return result

@@ -2,7 +2,7 @@
 import pytest
 
 from monomewb.model import Task, TaskState
-from monomewb.grid import GridState, BASE_BRIGHT, ALERT_BRIGHT
+from monomewb.grid import GridState, BASE_BRIGHT, ALERT_BRIGHT, SELECT_BRIGHT
 
 # 状态区亮度常量
 QUEUED_BRIGHT = 3
@@ -221,3 +221,65 @@ def test_render_frame_honors_idle_grace():
     # 有效状态是 THINKING：状态区取值应在 {0, 8}（随机亮灭），不是水波的 2~6
     vals = [grid.levels[y][0] for y in range(4)]
     assert all(v in (0, 8) for v in vals), f"期望 thinking 图案(0/8)，实际 {vals}"
+
+
+# ---------- 选中列标记（v2.12，SPEC 3.6）----------
+
+def test_selected_col_lights_middle_status_rows():
+    # 选中列：状态区中间两格（y=1/y=2）满亮，y=0/y=3 仍是状态亮度
+    grid = GridState()
+    task = Task(id="1", label="a", progress=0, state=TaskState.THINKING, selected=True)
+    grid.render([task])
+    assert grid.levels[1][0] == SELECT_BRIGHT
+    assert grid.levels[2][0] == SELECT_BRIGHT
+    assert grid.levels[0][0] == THINKING_BRIGHT
+    assert grid.levels[3][0] == THINKING_BRIGHT
+
+
+def test_unselected_col_keeps_pure_status_brightness():
+    # 未选中列：4 点都是状态亮度，不能出现标记
+    grid = GridState()
+    grid.render([Task(id="1", label="a", progress=0, state=TaskState.THINKING)])
+    for row in range(4):
+        assert grid.levels[row][0] == THINKING_BRIGHT
+
+
+def test_selected_mark_overrides_all_states_identically():
+    # 无论任务处于什么状态，标记都是恒定满亮（位置标记不参与状态表达）
+    for state in (TaskState.QUEUED, TaskState.WORKING,
+                  TaskState.BLOCKED, TaskState.DONE, TaskState.ERROR):
+        g = GridState()
+        g.render([Task(id="1", label="a", progress=0, state=state, selected=True)])
+        assert (g.levels[1][0], g.levels[2][0]) == (SELECT_BRIGHT, SELECT_BRIGHT), state
+
+
+def test_selected_mark_survives_animation_frames():
+    # 动画帧下也必须恒亮（水波/跑马灯不能把它带暗）
+    grid = GridState()
+    tasks = [
+        Task(id="1", label="a", progress=0, state=TaskState.ERROR, selected=True),
+        Task(id="2", label="b", progress=0, state=TaskState.ERROR),
+    ]
+    for t in (0.1, 0.7, 1.4, 2.9):
+        grid.render_frame(tasks, t)
+        assert grid.levels[1][0] == SELECT_BRIGHT, f"t={t}"
+        assert grid.levels[2][0] == SELECT_BRIGHT, f"t={t}"
+        # 未选中列走水波（ERROR 亮度 1~4），不会被标记污染
+        assert grid.levels[1][1] <= 4, f"t={t}"
+        assert grid.levels[2][1] <= 4, f"t={t}"
+
+
+def test_selected_col_mark_only_affects_its_own_column():
+    # 标记是列级信息：其他任务列/空列的 y=1,y=2 不得被点亮
+    grid = GridState()
+    tasks = [
+        Task(id="1", label="a", progress=0, state=TaskState.QUEUED, selected=True),
+        Task(id="2", label="b", progress=0, state=TaskState.QUEUED),
+    ]
+    grid.render(tasks)
+    assert grid.levels[1][0] == SELECT_BRIGHT
+    assert grid.levels[1][1] == QUEUED_BRIGHT
+    assert grid.levels[2][1] == QUEUED_BRIGHT
+    for x in range(2, 16):  # 空列
+        assert grid.levels[1][x] == 0
+        assert grid.levels[2][x] == 0

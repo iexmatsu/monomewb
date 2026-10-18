@@ -11,9 +11,9 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import time
-import urllib.request
 
 # 兼容可选依赖：websocket-client 未安装时，本模块所有 IO 函数抛 RuntimeError，
 # 但模块仍可 import（daemon 启动不因此失败）。
@@ -39,26 +39,80 @@ class CdpError(RuntimeError):
 
 
 def _is_available() -> bool:
-    """判断 CDP 端口是否可达（快速探测 /json）。"""
+    """判断 CDP 端口是否可达（快速探测 /json，直连回环、不走代理）。"""
     if not _WS_AVAILABLE:
         return False
+    conn = None
     try:
-        urllib.request.urlopen(CDP_HTTP + "/json", timeout=0.5)
-        return True
+        conn = http.client.HTTPConnection("127.0.0.1", 9222, timeout=0.5)
+        conn.request("GET", "/json", headers={"Connection": "close"})
+        return conn.getresponse().status == 200
     except Exception:  # noqa: BLE001 - 不可达即视为不可用
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
-def _page_ws_url() -> str:
-    """获取主窗口（type=page）的 WebSocket 调试地址。"""
+# WebSocket 调试地址缓存（v2.14）。
+# 原本每次调用都先请求 /json 拿 target id：daemon 每 2s 同步 + 每次按键都要打一次，
+# 而 WorkBuddy 的 CDP HTTP 端点偶发 `Remote end closed connection without response`
+# （连接被服务端直接关闭）。缓存 target id 后绝大多数调用不再触碰 /json，
+# 只有连接本身失败时才重新拉取（WorkBuddy 重启后 target id 会变）。
+_WS_URL_CACHE: tuple[str, float] | None = None
+_WS_URL_TTL = 60.0  # 缓存有效期（秒）；target id 在 WorkBuddy 生命周期内稳定
+
+
+def _fetch_targets() -> list:
+    """请求 /json，带一次重试。
+
+    v2.14：不再用 urllib —— 它会读取 `http_proxy` 等环境变量，把发往
+    127.0.0.1 的请求也丢给代理；而 launchd 启动的 daemon 与终端里的进程
+    环境不同，会出现「终端能连、daemon 连不上」的诡异差异
+    （表现为 `Remote end closed connection without response`）。
+    http.client 直连回环地址，不理会任何代理设置，显式 Connection: close
+    也避免服务端 keep-alive 处理差异。
+    """
+    last: Exception | None = None
+    for attempt in (0, 1):
+        conn = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", 9222, timeout=2)
+            conn.request(
+                "GET", "/json",
+                headers={"Host": "127.0.0.1:9222", "Connection": "close"},
+            )
+            resp = conn.getresponse()
+            return json.loads(resp.read())
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if attempt == 0:
+                time.sleep(0.05)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    raise CdpError(f"无法访问 CDP /json: {last}")
+
+
+def _page_ws_url(refresh: bool = False) -> str:
+    """获取主窗口（type=page）的 WebSocket 调试地址（带缓存）。"""
+    global _WS_URL_CACHE
     if not _WS_AVAILABLE:
         raise CdpError("websocket-client 未安装")
-    try:
-        data = json.load(urllib.request.urlopen(CDP_HTTP + "/json", timeout=2))
-    except Exception as e:  # noqa: BLE001
-        raise CdpError(f"无法访问 CDP /json: {e}") from e
+    if not refresh and _WS_URL_CACHE is not None:
+        url, at = _WS_URL_CACHE
+        if time.time() - at < _WS_URL_TTL:
+            return url
+    data = _fetch_targets()
     for t in data:
         if t.get("type") == "page" and "webSocketDebuggerUrl" in t:
+            _WS_URL_CACHE = (t["webSocketDebuggerUrl"], time.time())
             return t["webSocketDebuggerUrl"]
     raise CdpError("未找到 type=page 的调试目标")
 
@@ -92,7 +146,7 @@ def _eval(ws, expr: str, timeout: float = 3.0):
 # 等数秒超时；若每次调用都真等，daemon 渲染主循环会被冻结（LED 动画卡顿）。
 # 熔断器：一次连接失败后进入冷却期，期间所有调用立即抛 CdpError（不阻塞），
 # 冷却结束后允许下一次真实尝试（成功则关闭熔断，自动恢复）。
-_CB_COOLDOWN = 8.0  # 冷却秒数
+_CB_COOLDOWN = 3.0  # 冷却秒数（WorkBuddy 重启后 ~3 秒即可自动恢复）
 _cb_open_until = 0.0
 
 
@@ -111,20 +165,30 @@ def _connect():
     """建立到主窗口渲染进程的 CDP 连接（调用方负责 close）。
 
     带熔断：冷却期内立即抛 CdpError；连接失败触发熔断，成功则解除。
+    v2.14：失败后清缓存重试一次——WorkBuddy 重启会让旧 target id 失效，
+    此时第一次连不上、拉新地址即可成功；偶发的连接被关闭也能自愈，
+    不会因为一次抖动让 daemon 卡在"熔断冷却中"再也起不来。
     """
+    global _WS_URL_CACHE
     _cb_check()
-    try:
-        url = _page_ws_url()
-        # suppress_origin：Chrome 会拒绝带 Origin 的非浏览器连接，去掉 Origin 头即可连上。
-        ws = websocket.create_connection(url, timeout=3, suppress_origin=True)
-    except CdpError:
-        _cb_record(False)
-        raise
-    except Exception as e:  # noqa: BLE001 - 连接失败统一转 CdpError
-        _cb_record(False)
-        raise CdpError(f"CDP 连接失败: {e}") from e
-    _cb_record(True)
-    return ws
+    last: Exception | None = None
+    for attempt in (0, 1):
+        try:
+            url = _page_ws_url(refresh=(attempt == 1))
+            # suppress_origin：Chrome 会拒绝带 Origin 的非浏览器连接，去掉 Origin 头即可连上。
+            ws = websocket.create_connection(url, timeout=3, suppress_origin=True)
+            _cb_record(True)
+            return ws
+        except CdpError as e:
+            last = e
+        except Exception as e:  # noqa: BLE001 - 连接失败统一转 CdpError
+            last = e
+        if attempt == 0:
+            # 第一次失败：丢弃缓存的 target id，短暂等待后重试
+            _WS_URL_CACHE = None
+            time.sleep(0.1)
+    _cb_record(False)
+    raise CdpError(f"CDP 连接失败: {last}")
 
 
 # ---------- 可测的纯逻辑 ----------

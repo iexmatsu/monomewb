@@ -13,9 +13,9 @@ dependencies = [
     "mcp>=1.0,<2",
     "pystray>=0.19",
     "pillow>=10",
-    # CDP 会话切换/同步（Windows 上的 WorkBuddy 主窗口）
-    "websocket-client>=1.6; sys_platform == 'win32'",
-    # SAPI 离线中文朗读（朗读回答）
+    # CDP 会话切换/同步（WorkBuddy 主窗口，Windows/macOS 通用）
+    "websocket-client>=1.6",
+    # SAPI 离线中文朗读（朗读回答，仅 Windows；macOS 用系统自带 say，无依赖）
     "pywin32>=306; sys_platform == 'win32'",
 ]
 

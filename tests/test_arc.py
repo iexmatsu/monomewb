@@ -7,63 +7,94 @@ from monomewb.arc import (
     ScrollController, ApprovalController,
     render_scroll_ring, render_approval_ring, render_subagent_ring,
 )
-from monomewb.grid import status_brightness
-from monomewb.model import TaskState
+from monomewb.grid import status_brightness, GridState, SELECT_BRIGHT
+from monomewb.model import Task, TaskState
+
+
+def _tasks(states):
+    """把 TaskState / None 列表转成 Task / None 列表（v2.13 起 arc 接任务）。"""
+    return [
+        None if s is None else Task(id=str(i), label="t", progress=0, state=s)
+        for i, s in enumerate(states)
+    ]
 
 
 def test_render_cruise_ring_shape_and_bounds():
-    states = [TaskState.WORKING] + [None] * 15
-    ring = render_cruise_ring(states, focus=0, t=1.0)
+    ring = render_cruise_ring(_tasks([TaskState.WORKING] + [None] * 15), focus=0, t=1.0)
     assert len(ring) == RING_LEDS
     assert all(0 <= v <= 15 for v in ring)
 
 
-def test_render_cruise_ring_mirrors_grid_status_dots():
-    """v2.5：段 seg 的第 k 颗 LED 与 grid 状态区 (row=k, col=seg) 逐点一致。"""
+def test_render_cruise_ring_mirrors_grid_frame_exactly():
+    """v2.13：整块 ring 0 与 grid 同一时刻的帧逐格相等（同源 = 真同步）。"""
     states = [
         TaskState.QUEUED, TaskState.THINKING, TaskState.WORKING,
         TaskState.BLOCKED, TaskState.DONE, TaskState.ERROR,
     ] + [None] * 10
-    t = 0.37  # 任选一个非整数时刻，覆盖动画相位
-    ring = render_cruise_ring(states, focus=15, t=t)
-    for seg, state in enumerate(states):
-        if state is None:
-            continue
-        for k in range(SEG_LEDS):
-            assert ring[seg * SEG_LEDS + k] == status_brightness(state, k, seg, t)
+    tasks = _tasks(states)
+    g = GridState()
+    focus = 15  # 焦点游标会盖掉焦点段两端，比对时按游标规则替换
+    for t in (0.0, 0.37, 1.25):
+        g.render_frame([x for x in tasks if x is not None], t)
+        ring = render_cruise_ring(tasks, focus=focus, t=t)
+        for seg in range(COLS):
+            for k in range(SEG_LEDS):
+                expect = g.levels[k][seg]
+                if seg == focus and k in (0, SEG_LEDS - 1):
+                    expect = FOCUS_BRIGHT
+                assert ring[seg * SEG_LEDS + k] == expect, (t, seg, k)
 
 
 def test_render_cruise_ring_animation_varies_over_time():
     """与 grid 一致 = 真动画：同一状态不同时刻亮度应有变化（呼吸/追光等）。"""
-    states = [TaskState.WORKING, TaskState.DONE] + [None] * 14
+    tasks = _tasks([TaskState.WORKING, TaskState.DONE] + [None] * 14)
     snapshots = {
-        tuple(render_cruise_ring(states, focus=15, t=i * 0.3)[:2 * SEG_LEDS])
+        tuple(render_cruise_ring(tasks, focus=15, t=i * 0.3)[:2 * SEG_LEDS])
         for i in range(8)
     }
     assert len(snapshots) > 1
 
 
-def test_render_cruise_ring_focus_marker():
-    states = [TaskState.QUEUED] * 16
+def test_render_cruise_ring_focus_marker_on_both_ends():
+    """焦点游标在段两端（v2.13 移出中间，避免与选中标记抢位置）。"""
     t = 0.0
-    ring = render_cruise_ring(states, focus=5, t=t)
+    ring = render_cruise_ring(_tasks([TaskState.QUEUED] * 16), focus=5, t=t)
     fstart = 5 * SEG_LEDS
-    # 焦点段：中间 2 颗满亮常亮作游标
-    assert ring[fstart + 1] == FOCUS_BRIGHT
-    assert ring[fstart + 2] == FOCUS_BRIGHT
-    # 焦点段两侧 2 颗仍跑 grid 同步动画（QUEUED 水波 1-4，不是满亮）
-    assert ring[fstart] == status_brightness(TaskState.QUEUED, 0, 5, t)
-    assert ring[fstart + 3] == status_brightness(TaskState.QUEUED, 3, 5, t)
-    assert ring[fstart] < FOCUS_BRIGHT
-    assert ring[fstart + 3] < FOCUS_BRIGHT
-    # 非焦点段没有满亮游标（QUEUED 水波上限 4）
+    assert ring[fstart] == FOCUS_BRIGHT
+    assert ring[fstart + SEG_LEDS - 1] == FOCUS_BRIGHT
+    # 中间 2 颗仍是 QUEUED 水波（1~4），未被游标盖住
+    assert ring[fstart + 1] == status_brightness(TaskState.QUEUED, 1, 5, t)
+    assert ring[fstart + 2] == status_brightness(TaskState.QUEUED, 2, 5, t)
+    assert ring[fstart + 1] < FOCUS_BRIGHT
+    # 非焦点段没有满亮游标
     assert all(v < FOCUS_BRIGHT for v in ring[:fstart])
     assert all(v < FOCUS_BRIGHT for v in ring[fstart + SEG_LEDS:])
 
 
+def test_render_cruise_ring_selected_segment_matches_grid_mark():
+    """选中列：段中间 2 颗满亮，与 grid 3.6 的 y=1/y=2 一致。"""
+    tasks = _tasks([TaskState.QUEUED, TaskState.WORKING] + [None] * 14)
+    tasks[1].selected = True
+    for t in (0.0, 0.9, 2.1):
+        ring = render_cruise_ring(tasks, focus=15, t=t)
+        start = 1 * SEG_LEDS
+        assert ring[start + 1] == SELECT_BRIGHT, t
+        assert ring[start + 2] == SELECT_BRIGHT, t
+    # 未选中列不会被点亮标记
+    ring = render_cruise_ring(tasks, focus=15, t=0.4)
+    assert ring[1] != SELECT_BRIGHT
+
+
+def test_render_cruise_ring_paused_task_matches_grid_idle():
+    """暂停任务：arc 也要显示 QUEUED 弱静态（此前直接用 task.state，与 grid 不一致）。"""
+    task = Task(id="1", label="t", progress=0, state=TaskState.WORKING, paused=True)
+    ring = render_cruise_ring([task] + [None] * 15, focus=15, t=0.5)
+    for k in range(SEG_LEDS):
+        assert ring[k] == status_brightness(TaskState.QUEUED, k, 0, 0.5)
+
+
 def test_render_cruise_ring_empty_segment_dark():
-    states = [None] * 16
-    ring = render_cruise_ring(states, focus=0, t=0.0)
+    ring = render_cruise_ring([None] * 16, focus=0, t=0.0)
     seg2 = ring[2 * SEG_LEDS:(2 + 1) * SEG_LEDS]
     assert seg2 == [0] * SEG_LEDS
 

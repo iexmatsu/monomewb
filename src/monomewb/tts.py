@@ -1,12 +1,13 @@
-"""文本提取 + 微软语音朗读（契约见 SPEC.md 第 12 章）。
+"""文本提取 + 离线语音朗读（契约见 SPEC.md 第 12 章，跨平台见 v2.7）。
 
 两部分能力，彼此独立、均可测：
 
 1. 文本提取：从 transcript 文件（~/.workbuddy/projects/<dir>/<session_id>.jsonl）
    提取该会话「最新一轮 assistant 的完整回答文本」。
-2. 朗读：通过 Windows SAPI（win32com）用本地「Microsoft Huihui Desktop」语音朗读。
-   - 零网络、零 Edge、即时发声（SAPI 本地合成，最快）。
-   - win32com / SAPI 不可用时安全降级（不抛异常，daemon 不崩溃）。
+2. 朗读：按平台分发后端——
+   - Windows：SAPI（win32com）本地「Microsoft Huihui Desktop」语音，零网络、零 Edge。
+   - macOS：系统自带 `say` 命令，美嘉（Meijia）离线中文语音，零依赖。
+   后端不可用时安全降级（不抛异常，daemon 不崩溃）。
 
 纯函数（提取逻辑）与 IO（读文件 / 朗读）分离，便于测试。
 """
@@ -15,13 +16,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
-# 兼容可选依赖：win32com 未安装时，朗读函数抛 RuntimeError，但模块仍可 import。
+_IS_MAC = sys.platform == "darwin"
+
+# Windows 后端：兼容可选依赖 win32com，未安装时朗读安全降级，但模块仍可 import。
 try:
     import win32com.client  # type: ignore
     import pythoncom  # type: ignore
@@ -31,12 +36,28 @@ except ImportError:  # pragma: no cover - 依赖缺失路径
     pythoncom = None  # type: ignore
     _SAPI_AVAILABLE = False
 
+# macOS 后端：系统自带 say（婷婷为内置离线中文语音）。
+_SAY_AVAILABLE = _IS_MAC and shutil.which("say") is not None
+
+# 任一朗读后端可用即视为可朗读。
+_TTS_AVAILABLE = _SAY_AVAILABLE or _SAPI_AVAILABLE
+
 
 PROJECTS_DIR_DEFAULT = os.path.expanduser("~/.workbuddy/projects")
 
 # 微软离线中文女声（SAPI 名）。速度最快，无需联网/Edge。
 VOICE_HUIHUI = "Microsoft Huihui Desktop"
 RATE_FAST = 10  # SAPI 语速 -10..10，正值加快；10 = 最快
+
+# macOS say 语音与语速。
+# 语音按优先级回退：美嘉（用户偏好）→ 婷婷 → 系统默认（不传 -v）。
+# 注意：say -v '?' 列表**不包含**按需下载的中文语音，不能靠列表判断可用性；
+# say -v <不存在的名字> 也不报错（exit 0），只生成一个 ~512 字节的空音频。
+# 因此必须试合成一次、按音频体量判断（见 _say_voice_works）。
+SAY_VOICE_PREFERENCES = ("Meijia", "Tingting")
+# 语速：say 的 -r 实测在 900 处饱和（900 与 1200 生成的音频等长），即最快；
+# 但 900 实听偏赶，600 是「比默认快约 2.3 倍、仍听得清」的折中值（用户选定）。
+SAY_RATE = int(os.environ.get("MONOMEWB_SAY_RATE", "600"))
 
 
 # ---------- 文本提取（纯逻辑，可测）----------
@@ -166,14 +187,14 @@ def get_latest_answer(session_id: str, projects_dir: str = PROJECTS_DIR_DEFAULT)
 
 # ---------- 朗读（IO）----------
 
-# 当前朗读子进程。朗读用独立子进程（进程内同步 Speak 阻塞到读完），
-# 停止朗读 = kill 该子进程，可靠且无跨线程 COM marshaling 问题。
+# 当前朗读子进程。朗读用独立子进程（Windows 进程内同步 Speak 阻塞到读完；
+# macOS 直接拉起 say），停止朗读 = kill 该子进程，可靠且无跨线程 COM marshaling 问题。
 _SPEAK_LOCK = threading.Lock()
 _current_proc: subprocess.Popen | None = None
 
 
 def _speak_child_code(rate: int) -> str:
-    """生成子进程的朗读代码：独立进程内同步 Speak，读 stdin 直到结束。"""
+    """生成 Windows 子进程的朗读代码：独立进程内同步 Speak，读 stdin 直到结束。"""
     return (
         "import sys, pythoncom, win32com.client\n"
         "pythoncom.CoInitialize()\n"
@@ -189,15 +210,80 @@ def _speak_child_code(rate: int) -> str:
     )
 
 
+# 语音可用性探测结果缓存（None = 尚未探测；"" = 用系统默认语音）
+_voice_cache: str | None = None
+
+
+def _say_voice_works(name: str) -> bool:
+    """探测某个 say 语音是否真的可用（IO）。
+
+    不能用 `say -v '?'` 判断：macOS 按需下载的中文语音（美嘉/婷婷）不会出现在
+    该列表里。也不能只看退出码：`say -v <未知名>` 返回 0，但只产出一个约
+    512 字节的空音频。所以试合成一个单字，按音频体量判断（正常单字 > 4KB）。
+    """
+    out = os.path.join(
+        tempfile.gettempdir(), f".mwb-voice-check-{os.getpid()}.aiff"
+    )
+    try:
+        r = subprocess.run(
+            ["say", "-v", name, "-o", out, "测"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return r.returncode == 0 and os.path.getsize(out) > 4096
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+
+
+def _resolve_voice() -> str:
+    """解析实际使用的 say 语音名（空串 = 不传 -v，用系统默认语音）。
+
+    优先级：`MONOMEWB_SAY_VOICE` 环境变量 > `SAY_VOICE_PREFERENCES` 中第一个
+    真正可用的 > 空（系统默认）。结果进程内缓存，只在首次朗读付一次探测开销。
+    """
+    global _voice_cache
+    if _voice_cache is not None:
+        return _voice_cache
+    env = os.environ.get("MONOMEWB_SAY_VOICE")
+    if env is not None:
+        _voice_cache = env
+        return _voice_cache
+    for cand in SAY_VOICE_PREFERENCES:
+        if _say_voice_works(cand):
+            _voice_cache = cand
+            return _voice_cache
+    _voice_cache = ""
+    return _voice_cache
+
+
+def _speak_argv(rate: int) -> list[str]:
+    """按平台返回朗读子进程命令行（文本统一走 stdin）。"""
+    if _IS_MAC:
+        # say 不带文本参数时从 stdin 读取；-v 语音、-r 语速
+        argv = ["say"]
+        voice = _resolve_voice()
+        if voice:
+            argv += ["-v", voice]
+        argv += ["-r", str(SAY_RATE)]
+        return argv
+    return [sys.executable, "-c", _speak_child_code(rate)]
+
+
 def speak(text: str, rate: int = RATE_FAST) -> bool:
     """启动朗读（异步，立即返回）。返回是否成功启动。
 
     每次朗读启动一个独立子进程；停止朗读调用 stop() kill 该进程。
     """
     global _current_proc
-    if not _SAPI_AVAILABLE:
+    if not _TTS_AVAILABLE:
         return False
-    # 朗读前清理 markdown/代码符号（否则 SAPI 会念出 **、`、# 等，听起来是乱码）
+    # 朗读前清理 markdown/代码符号（否则会念出 **、`、# 等，听起来是乱码）
     text = clean_for_speech(text)
     text = text.strip()
     if not text:
@@ -208,7 +294,7 @@ def speak(text: str, rate: int = RATE_FAST) -> bool:
             return False
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-c", _speak_child_code(rate)],
+                _speak_argv(rate),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

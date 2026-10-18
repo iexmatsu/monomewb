@@ -48,11 +48,23 @@ def load_config(path: str = CONFIG_PATH_DEFAULT) -> dict:
         return {}
 
 
+def _basename_any(path: str) -> str:
+    """取路径最后一段，同时兼容 Windows(\\) 与 POSIX(/) 分隔符。
+
+    macOS 上 Path("C:\\a\\b").name 不会按 \\ 分段（整串作为文件名），
+    因此不能直接用 pathlib，需手动按两种分隔符切分。
+    """
+    import re
+
+    parts = [p for p in re.split(r"[\\/]", path.rstrip("\\/")) if p]
+    return parts[-1] if parts else ""
+
+
 def _workspace_from_cwd(cwd: str, workspace_map: dict[str, str]) -> str:
     """从会话 cwd 推导 workspace 名：目录最后一段，命中映射则用映射值。"""
     if not cwd:
         return "default"
-    name = Path(cwd.rstrip("\\/")).name or "default"
+    name = _basename_any(cwd) or "default"
     return workspace_map.get(name, name)
 
 
@@ -104,7 +116,7 @@ def _resolve_workspace(
     for candidate in (env_cwd, cwd):
         if not candidate:
             continue
-        name = Path(candidate.rstrip("\\/")).name or ""
+        name = _basename_any(candidate)
         if not name or _is_timestamp_dir(name):
             continue
         return workspace_map.get(name, name)

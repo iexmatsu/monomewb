@@ -53,7 +53,7 @@ class Task:
 
     __slots__ = (
         "id", "label", "progress", "state", "workspace", "priority", "paused",
-        "idle_since",
+        "idle_since", "selected",
     )
 
     def __init__(
@@ -66,6 +66,7 @@ class Task:
         priority: int = 0,
         paused: bool = False,
         idle_since: float | None = None,
+        selected: bool = False,
     ):
         if not isinstance(progress, int) or progress < 0 or progress > 3:
             raise ValueError(f"progress must be int in [0, 3], got {progress!r}")
@@ -84,6 +85,9 @@ class Task:
         # 用于「空闲宽限期」判定：刚被 Stop/SessionStart 置空闲后的短暂窗口内，
         # 仍按 THINKING 渲染，避免上一轮迟到的 Stop 覆盖本轮刚写入的 THINKING。
         self.idle_since = idle_since
+        # 是否为 WorkBuddy 侧边栏当前选中的会话（SPEC 3.6）。
+        # 由 CDP 会话同步写入；渲染时该列状态区中间两格（y=1/y=2）恒亮。
+        self.selected = bool(selected)
 
     def transition(self, dst: TaskState) -> None:
         """迁移到 dst；非法迁移抛 InvalidTransitionError。"""

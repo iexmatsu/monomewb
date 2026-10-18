@@ -31,7 +31,7 @@ import time
 
 from pythonosc import udp_client, osc_message_builder, osc_message
 
-from .grid import status_brightness
+from .grid import status_brightness, effective_state, SELECT_BRIGHT, SELECT_MARK_ROWS
 
 from .model import Task, TaskState
 from .serial import SERVER_PORT, DEFAULT_PREFIX
@@ -48,35 +48,45 @@ SEG_EMPTY_BRIGHT = 0  # 空段 = 灭
 
 
 def render_cruise_ring(
-    col_states: list[TaskState | None],
+    col_tasks: list[Task | None],
     focus: int,
     t: float,
 ) -> list[int]:
-    """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段中间 2 颗满亮作游标。
+    """渲染巡航环（ring 0）：16 段 × 4 LED，焦点段两端 2 颗作游标。
 
-    col_states[i] = 第 i 列任务状态（None=空列，完全不点亮）。
+    col_tasks[i] = 第 i 列任务（None=空列，完全不点亮）。
     返回 64 级亮度列表。
 
     v2.5：段的 4 颗 LED **逐点镜像 grid 对应列的状态区 4 格**——
     段 seg 的第 k 颗 LED = grid.status_brightness(state, row=k, col=seg, t)，
-    水波/随机亮灭/跑马灯/慢闪/呼吸与 grid 完全同步同相，
-    两块硬件读起来是同一套语言（v2.4 的静态三档仅存活一天即被取代：
-    用户要的"不烦"是"与 grid 一致的可预期变化"，而非静止）。
-    焦点游标（v2.0 起）盖在焦点段中间 2 颗上（满亮 15）。
+    水波/随机亮灭/跑马灯/慢闪/呼吸与 grid 完全同步同相。
+
+    v2.13 与 grid 严格同源：
+    - 状态用 `effective_state(task)`（含暂停→QUEUED、空闲宽限期→THINKING），
+      与 grid.render_frame 走同一个函数，避免两块硬件显示不同状态。
+    - 选中列：段中间 2 颗（k=1,2）= SELECT_BRIGHT 恒亮，与 grid 3.6 的
+      y=1/y=2 标记完全一致。
+    - 焦点游标改到**两端**（k=0, k=3）：中间已被选中标记占用，
+      同位置会无法区分"选中"和"旋钮指针"。
     """
     ring = [0] * RING_LEDS
     for seg in range(COLS):
-        state = col_states[seg]
+        task = col_tasks[seg] if seg < len(col_tasks) else None
         start = seg * SEG_LEDS
-        if state is None:
+        if task is None:
             continue  # 空段灭（ring 已初始化为 0）
+        state = effective_state(task)
         for k in range(SEG_LEDS):
             # LED k ↔ grid 状态区第 k 行（y=k），列 = seg
             ring[start + k] = status_brightness(state, k, seg, t)
-    # 焦点游标：中间 2 颗常亮（空列也可聚焦——等价 grid 空列新建）
+        # 选中列标记：与 grid 的 y=1/y=2 恒亮保持一致
+        if task.selected:
+            for k in SELECT_MARK_ROWS:
+                ring[start + k] = SELECT_BRIGHT
+    # 焦点游标：两端 2 颗常亮（空列也可聚焦——等价 grid 空列新建）
     fstart = (focus % COLS) * SEG_LEDS
-    ring[fstart + 1] = FOCUS_BRIGHT
-    ring[fstart + 2] = FOCUS_BRIGHT
+    ring[fstart] = FOCUS_BRIGHT
+    ring[fstart + SEG_LEDS - 1] = FOCUS_BRIGHT
     return ring
 
 
@@ -400,10 +410,13 @@ class ArcConnection:
         finally:
             sock.close()
 
-    def connect(self, dev_port: int | None = None) -> None:
-        """连接 arc。dev_port 缺省时自行 discover 并挑 type 含 "arc" 的设备。"""
+    def connect(self, dev_port: int | None = None, discover_timeout: float = 1.0) -> None:
+        """连接 arc。dev_port 缺省时自行 discover 并挑 type 含 "arc" 的设备。
+
+        discover_timeout 可调小以支持主循环里的热插拔重试（回环 UDP 通常 <10ms 就回）。
+        """
         if dev_port is None:
-            devices = self.discover()
+            devices = self.discover(timeout=discover_timeout)
             arc = next((d for d in devices if "arc" in d[1].lower()), None)
             if arc is None:
                 raise RuntimeError("未发现 monome arc（是否已插入？）")
@@ -413,8 +426,20 @@ class ArcConnection:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("127.0.0.1", 0))
         self.listen_port = self._sock.getsockname()[1]
-        self._sock.settimeout(0.005)  # 近非阻塞，同 grid
+        # v2.15：非阻塞（原 settimeout(0.005) 会让每帧排空循环固定白等 5ms）
+        self._sock.setblocking(False)
         self._sender = udp_client.SimpleUDPClient("127.0.0.1", self.dev_port)
+        self.reassert_port()
+
+    def reassert_port(self) -> None:
+        """重新声明事件端口与 prefix（v2.13 保活）。
+
+        与 grid 同一机制：serialosc 的端口注册会被设备重枚举 / serialoscd 重启 /
+        其他客户端后注册覆盖。失效后**环照常能画（发送不需要注册），
+        但旋钮事件被静默丢弃**——症状是「有灯但拧了没反应」。
+        实测重发只会被设备回显 `/sys/port`，不产生假事件。
+        """
+        assert self._sender is not None
         self._sender.send_message("/sys/port", [self.listen_port])
         self._sender.send_message("/sys/prefix", [self.prefix])
 
@@ -440,7 +465,7 @@ class ArcConnection:
         assert self._sock is not None
         try:
             data, _ = self._sock.recvfrom(65536)
-        except socket.timeout:
+        except (socket.timeout, BlockingIOError):
             return None
         try:
             m = osc_message.OscMessage(data)

@@ -2,7 +2,7 @@
 import pytest
 
 from monomewb.model import Task, TaskState
-from monomewb.keys import KeyEvent, Action, InteractionMapper
+from monomewb.keys import KeyEvent, Action, InteractionMapper, KeyGate
 
 
 # ---------- KeyEvent 解析 ----------
@@ -196,3 +196,91 @@ def test_empty_col_status_rows_return_new(y):
     assert action is not None
     assert action.kind == "new"
     assert action.col == 5
+
+
+# ---------- KeyGate 幽灵按键过滤（v2.11，SPEC 7.9）----------
+
+def _batch(*items):
+    """构造 [(到达时刻, KeyEvent)]，items 为 (t, x, y, s)。"""
+    return [(t, KeyEvent(x=x, y=y, state=s)) for t, x, y, s in items]
+
+
+def test_gate_passes_normal_human_presses():
+    # 人类按键：间隔 80~150ms，互不相同 → 全部放行
+    gate = KeyGate()
+    out = gate.filter_batch(_batch(
+        (1.000, 0, 5, 1),
+        (1.080, 0, 5, 0),
+        (1.200, 1, 5, 1),
+        (1.280, 1, 5, 0),
+    ))
+    assert [r for _ev, r in out] == ["", "", "", ""]
+
+
+def test_gate_drops_burst_of_three_within_25ms():
+    # 串口噪声/重放：3 条挤在 20ms 内 → 整串丢弃（不可能人手连按）
+    gate = KeyGate()
+    out = gate.filter_batch(_batch(
+        (2.000, 0, 0, 1),
+        (2.008, 1, 0, 1),
+        (2.016, 2, 5, 1),
+    ))
+    assert [r for _ev, r in out] == ["burst", "burst", "burst"]
+
+
+def test_gate_keeps_two_fast_events_below_threshold():
+    # 只有 2 条、间隔 10ms —— 未达成串阈值，按普通事件处理
+    gate = KeyGate()
+    out = gate.filter_batch(_batch(
+        (3.000, 0, 4, 1),
+        (3.010, 1, 4, 1),
+    ))
+    assert [r for _ev, r in out] == ["", ""]
+
+
+def test_gate_silence_window_after_port_assert():
+    # /sys/port 重发后 300ms 内：事件一律丢弃（该窗口是重放高发期）
+    gate = KeyGate()
+    gate.silence_for(10.0, 0.3)
+    out = gate.filter_batch(_batch(
+        (10.100, 2, 5, 1),   # 窗口内
+        (10.500, 3, 5, 1),   # 窗口外
+    ))
+    assert [r for _ev, r in out] == ["post_assert", ""]
+
+
+def test_gate_debounce_same_key():
+    # 同一 (x,y,state) 在 200ms 内重复 → 第二次丢弃，之后放行
+    gate = KeyGate()
+    out = gate.filter_batch(_batch(
+        (20.000, 4, 7, 1),
+        (20.100, 4, 7, 1),
+        (20.400, 4, 7, 1),
+    ))
+    assert [r for _ev, r in out] == ["", "debounce", ""]
+
+
+def test_gate_state_change_is_not_debounced():
+    # 按下后立刻释放不算重复（state 不同）
+    gate = KeyGate()
+    out = gate.filter_batch(_batch(
+        (30.000, 0, 0, 1),
+        (30.060, 0, 0, 0),
+    ))
+    assert [r for _ev, r in out] == ["", ""]
+
+
+def test_gate_burst_across_many_events_all_dropped():
+    # 128 键全量重放：10ms 间隔连续 8 条（模拟 firmware 状态 dump）
+    gate = KeyGate()
+    batch = [(40.0 + i * 0.01, KeyEvent(x=i % 16, y=i % 8, state=1)) for i in range(8)]
+    out = gate.filter_batch(batch)
+    assert all(r == "burst" for _ev, r in out)
+
+
+def test_gate_single_frame_total_guard():
+    # 一帧内 6 条以上（间隔被 drain 抖动拉大也算）→ 整批丢弃
+    gate = KeyGate()
+    batch = [(50.0 + i * 0.05, KeyEvent(x=i, y=5, state=1)) for i in range(6)]
+    out = gate.filter_batch(batch)
+    assert all(r == "burst" for _ev, r in out)

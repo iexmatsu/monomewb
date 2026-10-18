@@ -71,6 +71,11 @@ def merge_sessions(
             tag = str(s.get("tag", ""))
             running = bool(s.get("running"))
             unread = bool(s.get("unread"))
+            # 选中标记（SPEC 3.6）：跟随侧边栏高亮项，用于 grid 上的列定位
+            sel = bool(s.get("selected"))
+            if t.selected != sel:
+                t.selected = sel
+                changed = True
             if running:
                 # 正在运行：不动作（等 hook 推进，避免抖动）
                 pass
@@ -102,6 +107,7 @@ def merge_sessions(
                     progress=0,
                     state=TaskState.QUEUED,
                     workspace="default",
+                    selected=bool(s.get("selected")),
                 )
             )
             changed = True
@@ -111,6 +117,21 @@ def merge_sessions(
     if [t.id for t in merged] != [t.id for t in existing]:
         changed = True
     return merged, changed
+
+
+def mark_selected(tasks: list[Task], task_id: str) -> bool:
+    """乐观标记：把 task_id 设为唯一选中项，其余取消。返回是否有变化。
+
+    用于 grid 上按列切换会话的即时反馈（SPEC 3.6）——CDP 往返有延迟，
+    等同步回来才亮会有明显滞后。真实值随后由 `merge_sessions` 纠偏。
+    """
+    changed = False
+    for t in tasks:
+        want = t.id == task_id
+        if t.selected != want:
+            t.selected = want
+            changed = True
+    return changed
 
 
 def sync_from_cdp(existing: list[Task]) -> tuple[list[Task], bool]:

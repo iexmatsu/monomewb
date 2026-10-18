@@ -359,7 +359,7 @@ dependencies = [
     { name = "pystray" },
     { name = "python-osc" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
-    { name = "websocket-client", marker = "sys_platform == 'win32'" },
+    { name = "websocket-client" },
 ]
 
 [package.optional-dependencies]
@@ -375,7 +375,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "python-osc", specifier = ">=1.8" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=306" },
-    { name = "websocket-client", marker = "sys_platform == 'win32'", specifier = ">=1.6" },
+    { name = "websocket-client", specifier = ">=1.6" },
 ]
 provides-extras = ["dev"]
 

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import socket
+import time
 
 from pythonosc import udp_client, osc_message_builder, osc_message
 
@@ -70,9 +71,12 @@ class MonomeConnection:
             raise RuntimeError("未发现 monome grid（serialosc 是否运行？）")
         self.dev_id, self.dev_type, self.dev_port = grid
 
-        # 3. 设置按键目标端口为本进程监听端口，然后恢复极短超时（近非阻塞）轮询。
-        # 超时须远小于一帧，否则 poll_key 的 recvfrom 会阻塞动画渲染循环。
-        self._sock.settimeout(0.005)
+        # 3. 设置按键目标端口为本进程监听端口，然后切换为非阻塞轮询。
+        # v2.15：原来用 settimeout(0.005)，每次 poll 结束都要**等满 5ms 超时**
+        # 才返回 None——主循环每帧白等 5ms（arc 再 5ms，合计 ~15ms），
+        # 30fps 目标被拖到 26fps。非阻塞 socket 的 recvfrom 立即抛
+        # BlockingIOError，零等待。
+        self._sock.setblocking(False)
         self._sender = udp_client.SimpleUDPClient("127.0.0.1", self.dev_port)
         self._sender.send_message("/sys/port", [self.listen_port])
         # 持久的 GridClient：复用同一个 sender socket，避免每次 send_frame 新建
@@ -81,25 +85,55 @@ class MonomeConnection:
             sender=_UdpSender(self._sender), prefix=self.prefix
         )
 
+    def reassert_port(self) -> None:
+        """重新声明按键目标端口（/sys/port）。
+
+        serialosc-device 的 port 注册不是永久的：设备重新枚举、serialoscd 重启、
+        或另一个客户端（如 interactive 调试程序）后注册过，都会把注册改成别处，
+        此后按键事件静默丢失（LED 仍能亮——发送不需要注册，所以症状是
+        「灯正常但所有按键无反应」）。定期重发即可自愈。
+        """
+        if self._sender is None:
+            return
+        try:
+            self._sender.send_message("/sys/port", [self.listen_port])
+        except Exception:  # noqa: BLE001 - 保活失败不应影响渲染
+            pass
+
     def send_frame(self, levels: list[list[int]]) -> None:
         assert self._client is not None
         self._client.send_frame(levels)
 
     def poll_key(self) -> tuple[int, int, int] | None:
         """非阻塞地取一条按键事件，无则返回 None。"""
+        batch = self.poll_keys(max_n=1)
+        if not batch:
+            return None
+        _t, x, y, s = batch[0]
+        return x, y, s
+
+    def poll_keys(self, max_n: int = 64) -> list[tuple[float, int, int, int]]:
+        """非阻塞地取走当前已到达的全部按键事件，并记录每条的到达时刻。
+
+        批量取是**成串噪声检测的前提**（SPEC 7.9）：单帧只取一条会把一串
+        噪声摊到十几帧，看起来就像人类快速连点。返回 [(monotonic, x, y, s)]。
+        """
         assert self._sock is not None
-        try:
-            data, _ = self._sock.recvfrom(65536)
-        except socket.timeout:
-            return None
-        try:
-            m = osc_message.OscMessage(data)
-        except Exception:
-            return None
-        if m.address == f"{self.prefix}/grid/key":
-            x, y, s = m.params
-            return int(x), int(y), int(s)
-        return None
+        out: list[tuple[float, int, int, int]] = []
+        for _ in range(max_n):
+            try:
+                data, _ = self._sock.recvfrom(65536)
+            except (socket.timeout, BlockingIOError):
+                break  # 非阻塞无数据 / 已排空
+            t = time.monotonic()
+            try:
+                m = osc_message.OscMessage(data)
+            except Exception:
+                continue
+            if m.address == f"{self.prefix}/grid/key" and len(m.params) >= 3:
+                x, y, s = m.params[0], m.params[1], m.params[2]
+                out.append((t, int(x), int(y), int(s)))
+        return out
 
     def close(self) -> None:
         if self._sock is not None:

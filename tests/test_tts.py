@@ -188,9 +188,37 @@ def test_speak_starts_subprocess(monkeypatch):
 
     import monomewb.tts as t
     t._current_proc = None
-    monkeypatch.setattr(t, "_SAPI_AVAILABLE", True)
+    monkeypatch.setattr(t, "_TTS_AVAILABLE", True)
+    # 语音探测会调用 subprocess.run（内部也用 Popen），这里预置探测结果，
+    # 让本用例专注验证 speak 的启动行为，不依赖本机装没装中文语音。
+    monkeypatch.setattr(t, "_voice_cache", "Meijia")
     monkeypatch.setattr(t.subprocess, "Popen", lambda *a, **k: _FakeProc())
     assert speak("你好") is True
+
+
+def test_resolve_voice_prefers_env(monkeypatch):
+    # 显式指定 MONOMEWB_SAY_VOICE 时直接采用，不做任何探测
+    import monomewb.tts as t
+    monkeypatch.setattr(t, "_voice_cache", None)
+    monkeypatch.setenv("MONOMEWB_SAY_VOICE", "Tingting")
+    monkeypatch.setattr(
+        t, "_say_voice_works", lambda name: (_ for _ in ()).throw(AssertionError)
+    )
+    assert t._resolve_voice() == "Tingting"
+
+
+def test_resolve_voice_falls_back_in_order(monkeypatch):
+    # 美嘉不可用时回退婷婷；全都不可用则返回空串（交给 say 用系统默认）
+    import monomewb.tts as t
+    monkeypatch.delenv("MONOMEWB_SAY_VOICE", raising=False)
+
+    monkeypatch.setattr(t, "_voice_cache", None)
+    monkeypatch.setattr(t, "_say_voice_works", lambda n: n == "Tingting")
+    assert t._resolve_voice() == "Tingting"
+
+    monkeypatch.setattr(t, "_voice_cache", None)
+    monkeypatch.setattr(t, "_say_voice_works", lambda n: False)
+    assert t._resolve_voice() == ""
 
 
 def test_speak_refuses_when_already_speaking(monkeypatch):
@@ -201,7 +229,7 @@ def test_speak_refuses_when_already_speaking(monkeypatch):
 
     import monomewb.tts as t
     t._current_proc = _FakeProc()
-    monkeypatch.setattr(t, "_SAPI_AVAILABLE", True)
+    monkeypatch.setattr(t, "_TTS_AVAILABLE", True)
     assert speak("你好") is False
 
 

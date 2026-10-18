@@ -22,7 +22,7 @@
 
 ### 1. 安装（uv）
 
-包管理用 [uv](https://docs.astral.sh/uv/)（先装好 uv，Windows：`winget install astral-sh.uv`）。
+包管理用 [uv](https://docs.astral.sh/uv/)（先装好 uv，Windows：`winget install astral-sh.uv`；macOS：`brew install uv`）。
 
 ```bash
 git clone https://github.com/iexmatsu/monomewb.git
@@ -35,42 +35,52 @@ uv sync --extra dev
 uv run pytest -q
 ```
 
-所有启动脚本（`start_tray.bat` 等）都引用项目内 `.venv`（`%~dp0` 相对定位），仓库 clone 到任意路径都能直接用。
+> **macOS 注意**：如果项目路径含空格（如外置卷 `Lightspeed - Data`），setuptools 的
+> editable 安装会报 `EEXIST: mkdir` 失败。改用 `uv sync --extra dev --no-editable`
+> 即可；注意此模式是「快照安装」，之后改了 `src/` 代码要重跑一次 sync 才生效
+> （跑测试不受影响，pytest 配置直接走 `src/`）。
 
-依赖（Windows 上会自动装 CDP 与朗读相关组件）：
+所有启动脚本（`start_tray.bat` / `start_tray.command` 等）都引用项目内 `.venv`（相对定位），仓库 clone 到任意路径都能直接用。
+
+依赖：
 
 | 包 | 用途 |
 |---|---|
 | `python-osc` | 与 serialosc 通信（推 LED、收按键） |
-| `pystray` + `pillow` | 系统托盘应用 |
-| `websocket-client` | CDP：操作 WorkBuddy 主窗口（Windows） |
-| `pywin32` | SAPI 离线中文朗读（Windows） |
+| `pystray` + `pillow` | 系统托盘 / macOS 菜单栏应用 |
+| `websocket-client` | CDP：操作 WorkBuddy 主窗口（Windows / macOS） |
+| `pywin32` | SAPI 离线中文朗读（仅 Windows；macOS 用系统自带 `say`，零依赖） |
 | `mcp` | MCP server（**可选扩展**，见下文） |
 
 ### 2. 启动
 
 **推荐：系统托盘**（取代手动启停脚本）
 
-```
-双击 start_tray.bat
-```
+- Windows：双击 `start_tray.bat`
+- macOS：双击 `start_tray.command`（图标在屏幕右上角菜单栏）
 
-托盘图标出现在屏幕右下角：**亮绿色 = Daemon 运行中，灰色 = 已停止**。右键图标：
+托盘图标：**亮绿色 = Daemon 运行中，灰色 = 已停止**。右键（macOS 左键点菜单栏图标）：
 
 - `启动 Daemon` / `停止 Daemon`
 - `退出程序`（会一并停止 Daemon）
 
-开机自启（一次即可）：双击 `install_tray_autostart.bat`（卸载：`uninstall_tray_autostart.bat`）。
+开机自启（一次即可）：
 
-> 迁移提醒：如果你之前是用 `start_daemon*.bat` 手动启的，迁到托盘前先跑 `stop_daemon.bat` 停掉旧的，避免两个 Daemon 抢 serialosc 端口。
+- Windows：双击 `install_tray_autostart.bat`（卸载：`uninstall_tray_autostart.bat`）
+- macOS：`bash install_tray_autostart_mac.sh`（注册 LaunchAgent；卸载：`bash uninstall_tray_autostart_mac.sh`）
+
+> 迁移提醒：如果你之前是手动启的 daemon，迁到托盘前先停掉旧的（Windows `stop_daemon.bat`；macOS `bash stop_daemon.sh`），避免两个 Daemon 抢 serialosc 端口。
 
 ### 3. 接上键盘
 
-确保 [serialosc](https://monome.org/docs/serialosc/) 在跑、grid 已连接。Daemon 会自动发现设备并推送帧，日志在 `daemon.log`。
+确保 [serialosc](https://monome.org/docs/serialosc/) 在跑、grid 已连接。Daemon 会自动发现设备并推送帧，日志在 `~/.workbuddy/logs/monomewb-daemon.log`（可用 `MONOMEWB_LOG` 覆盖）。
+
+> **幽灵按键（自动新建任务 / 自动开语音）已过滤**：daemon 会丢弃「成串到达」「`/sys/port` 重发后 300ms 内」「同键 200ms 内重复」的异常事件，并记到 `~/.workbuddy/logs/monomewb-keys.log`。
+> 调参：`MONOMEWB_PORT_ASSERT_SILENCE_SEC`（静默窗，默认 0.3）、`MONOMEWB_PORT_ASSERT_INTERVAL`（保活间隔，默认 10）、`MONOMEWB_KEY_LOG`（取证日志路径）。
 
 ### 4. 接入 WorkBuddy（hook）
 
-要让 grid 反映 agent 状态，需要注册 WorkBuddy hook。**每台机器跑一次**（Git Bash）：
+要让 grid 反映 agent 状态，需要注册 WorkBuddy hook。**每台机器跑一次**：
 
 ```bash
 bash install_hooks.sh
@@ -81,7 +91,8 @@ bash install_hooks.sh
 改完**重启 WorkBuddy** 生效。
 
 > **需要按键操作会话（切换/停止/语音/发送）时**，WorkBuddy 必须用 CDP 启动：
-> 双击 `start_workbuddy_cdp.bat`（开 9222 调试端口）。平时用 `start_workbuddy_normal.bat` 恢复。
+> Windows 双击 `start_workbuddy_cdp.bat`；macOS 双击 `start_workbuddy_cdp.command`
+> （开 9222 调试端口）。平时用对应的 `start_workbuddy_normal.*` 恢复。
 > CDP 不可用时，状态显示仍然工作，只有按键操作会降级。
 
 ---
@@ -109,6 +120,15 @@ bash install_hooks.sh
 | `BLOCKED` | 慢闪（0~15，1Hz） | 等待审批 |
 | `DONE` | 全亮（15） | 完成 |
 | `ERROR` | 水波（同 QUEUED） | 被停止（主动停止 = 回到待命，无告警光效） |
+
+### 选中列标记（v2.12）
+
+WorkBuddy 里当前打开的那个会话，在 grid 上以**该列状态区中间两格（y=1、y=2）恒亮满亮 15** 标出，一眼就能定位"我现在在哪一列"。
+
+- 位置标记，不参与任何动画（状态动画仍在 y=0、y=3 上继续）。
+- 与侧边栏高亮同步，周期 2s（`MONOMEWB_SESSION_SYNC_INTERVAL`）。
+- 在 grid 上按列切会话时立刻点亮该列（乐观更新），随后由 CDP 同步纠偏。
+- 空列（新建区）不显示标记。
 
 ---
 
@@ -193,23 +213,25 @@ src/monomewb/
 
 ## 脚本
 
-| 脚本 | 用途 |
-|---|---|
-| `start_tray.bat` | **推荐入口**：启动系统托盘（自动拉起 Daemon） |
-| `install_tray_autostart.bat` / `uninstall_tray_autostart.bat` | 开机自启托盘 安装 / 卸载 |
-| `start_workbuddy_cdp.bat` / `start_workbuddy_normal.bat` | 以 CDP 模式 / 普通模式启动 WorkBuddy |
-| `start_daemon.bat` / `start_daemon_hidden.bat` / `stop_daemon.bat` | 旧的手动启停（托盘已取代，保留备用） |
-| `install_hooks.sh` | 换机安装：生成 hook 脚本（指向本项目 .venv）并检查 WorkBuddy 配置 |
+| Windows | macOS | 用途 |
+|---|---|---|
+| `start_tray.bat` | `start_tray.command` | **推荐入口**：启动系统托盘/菜单栏（自动拉起 Daemon） |
+| `install_tray_autostart.bat` / `uninstall_tray_autostart.bat` | `install_tray_autostart_mac.sh` / `uninstall_tray_autostart_mac.sh` | 开机自启托盘 安装 / 卸载（macOS 用 LaunchAgent） |
+| `start_workbuddy_cdp.bat` / `start_workbuddy_normal.bat` | `start_workbuddy_cdp.command` / `start_workbuddy_normal.command` | 以 CDP 模式 / 普通模式启动 WorkBuddy |
+| — | `workbuddy_cdp_launch.sh` | CDP 启动核心逻辑（非交互，供 .command 与登录自启共用） |
+| — | `install_workbuddy_cdp_autostart_mac.sh` / `uninstall_workbuddy_cdp_autostart_mac.sh` | WorkBuddy CDP 模式**登录自启** 安装 / 卸载（macOS LaunchAgent） |
+| `start_daemon.bat` / `start_daemon_hidden.bat` / `stop_daemon.bat` | `start_daemon.command` / `stop_daemon.sh` | 旧的手动启停（托盘已取代，保留备用） |
+| `install_hooks.sh` | `install_hooks.sh`（同一脚本，跨平台） | 换机安装：生成 hook 脚本（指向本项目 .venv）并检查 WorkBuddy 配置 |
 
-> 所有 `.bat` 用 `%~dp0` 相对定位项目内 `.venv`，无硬编码路径；Windows `.bat` 脚本必须纯 ASCII（中文会被 GBK 解码乱码）。
+> 所有脚本相对定位项目内 `.venv`，无硬编码路径；Windows `.bat` 脚本必须纯 ASCII（中文会被 GBK 解码乱码），macOS `.command`/`.sh` 无此限制。
 
 ### 换机迁移清单
 
 1. 装 [uv](https://docs.astral.sh/uv/) 和 Git，clone 仓库；
 2. `uv sync --extra dev`（建项目 `.venv`，依赖按 `uv.lock` 锁定）；
 3. `bash install_hooks.sh`（生成 hook + 按提示补 `settings.json` / `mcp.json`）；
-4. 双击 `start_tray.bat` 启动；需要按键操作时 WorkBuddy 用 `start_workbuddy_cdp.bat` 启动；
-5. （可选）双击 `install_tray_autostart.bat` 注册开机自启。
+4. 启动托盘：Windows 双击 `start_tray.bat`，macOS 双击 `start_tray.command`；需要按键操作时 WorkBuddy 用对应的 `start_workbuddy_cdp.*` 启动；
+5. （可选）注册开机自启（见上表）。
 
 ---
 

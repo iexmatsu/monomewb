@@ -104,28 +104,28 @@ def test_circuit_breaker_blocks_after_failure(monkeypatch):
 
     calls = {"n": 0}
 
-    def boom():
+    def boom(refresh=False):
         calls["n"] += 1
         raise ss.CdpError("down")
 
     monkeypatch.setattr(ss, "_page_ws_url", boom)
     monkeypatch.setattr(ss, "_cb_open_until", 0.0)  # 重置熔断状态
 
-    # 第一次：真实尝试，失败 → 触发熔断
+    # 第一次：真实尝试（v2.14 失败后会清缓存重试一次），仍失败 → 触发熔断
     with pytest.raises(ss.CdpError):
         ss._connect()
-    assert calls["n"] == 1
+    assert calls["n"] == 2  # 首次尝试 + 一次重试
 
     # 冷却期内：立即失败，不再发起连接（不阻塞）
     with pytest.raises(ss.CdpError, match="熔断"):
         ss._connect()
-    assert calls["n"] == 1
+    assert calls["n"] == 2  # 冷却期内没有新的真实尝试
 
     # 冷却结束：允许下一次真实尝试
     monkeypatch.setattr(ss, "_cb_open_until", 0.0)
     with pytest.raises(ss.CdpError):
         ss._connect()
-    assert calls["n"] == 2
+    assert calls["n"] == 4  # 又一轮「尝试 + 重试」
     monkeypatch.setattr(ss, "_cb_open_until", 0.0)  # 清理，避免影响其他测试
 
 
@@ -136,7 +136,7 @@ def test_circuit_breaker_closes_on_success(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(ss, "_page_ws_url", lambda: "ws://fake")
+    monkeypatch.setattr(ss, "_page_ws_url", lambda refresh=False: "ws://fake")
     monkeypatch.setattr(ss.websocket, "create_connection", lambda *a, **k: _FakeWs())
     monkeypatch.setattr(ss, "_cb_open_until", 10**18)  # 强制熔断中
 
@@ -165,3 +165,78 @@ def test_handle_select_hook_task_attempts_switch():
     # 无论 CDP 是否可用，都不抛异常；结果要么成功要么降级失败
     assert isinstance(ok, bool)
     assert isinstance(msg, str)
+
+
+# ---------- ws 地址缓存与 /json 重试（v2.14）----------
+
+def test_page_ws_url_cached_between_calls(monkeypatch):
+    """/json 是偶发失败的根源：缓存 target id 后绝大多数调用不再碰它。"""
+    import monomewb.session_switch as ss
+    calls = {"n": 0}
+
+    def fake_fetch():
+        calls["n"] += 1
+        return [{"type": "page", "webSocketDebuggerUrl": "ws://x"}]
+
+    monkeypatch.setattr(ss, "_fetch_targets", fake_fetch)
+    monkeypatch.setattr(ss, "_WS_URL_CACHE", None)
+    assert ss._page_ws_url() == "ws://x"
+    assert ss._page_ws_url() == "ws://x"
+    assert calls["n"] == 1  # 命中缓存
+    assert ss._page_ws_url(refresh=True) == "ws://x"
+    assert calls["n"] == 2  # 强制刷新
+
+
+def test_fetch_targets_retries_once_on_connection_closed(monkeypatch):
+    """`Remote end closed connection without response` 是瞬时抖动，重试一次即可恢复。"""
+    import monomewb.session_switch as ss
+    calls = {"n": 0}
+
+    class _FakeResp:
+        def read(self):
+            return b'[{"type": "page"}]'
+
+    class _FakeConn:
+        def __init__(self, *a, **k):
+            pass
+
+        def request(self, *a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("Remote end closed connection without response")
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ss.http.client, "HTTPConnection", _FakeConn)
+    assert ss._fetch_targets() == [{"type": "page"}]
+    assert calls["n"] == 2
+
+
+def test_is_available_bypasses_env_proxy(monkeypatch):
+    """launchd 与终端环境不同导致过「终端能连、daemon 连不上」，
+    所以探测必须直连回环、完全不碰 urllib/代理。"""
+    import monomewb.session_switch as ss
+    assert "urllib" not in ss.__dict__  # 模块不再依赖 urllib（代理来源）
+
+    class _Resp:
+        status = 200
+
+    class _Conn:
+        def __init__(self, *a, **k):
+            pass
+
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return _Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ss.http.client, "HTTPConnection", _Conn)
+    assert ss._is_available() is True

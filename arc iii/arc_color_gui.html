@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>arc 4 · 颜色调节</title>
+<style>
+  :root {
+    --bg: #16181d;
+    --panel: #1e2128;
+    --panel-2: #262a33;
+    --line: #333844;
+    --text: #e6e8ee;
+    --dim: #8b93a5;
+    --accent: #34d399;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 24px 40px;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+    max-width: 860px; margin-inline: auto;
+  }
+  h1 { font-size: 17px; font-weight: 600; margin: 0 0 4px; letter-spacing: .2px; }
+  .sub { color: var(--dim); font-size: 12.5px; margin-bottom: 20px; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .bar {
+    display: flex; align-items: center; gap: 14px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px 14px; margin-bottom: 18px;
+  }
+  button {
+    font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 14px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: #4a5163; background: #2c3340; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #1f6f52; border-color: #2f9e75; color: #eafff7; }
+  button.primary:hover:not(:disabled) { background: #23805e; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
+  .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .status { font-size: 13px; color: var(--dim); }
+
+  .ring {
+    display: grid;
+    grid-template-columns: 54px 64px 110px 1fr 64px;
+    align-items: center; gap: 14px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
+  }
+  .ring .name { font-weight: 600; color: var(--dim); font-size: 13px; }
+  .swatch {
+    width: 64px; height: 40px; border-radius: 7px;
+    border: 1px solid var(--line); padding: 0; background: none;
+    cursor: pointer; overflow: hidden;
+  }
+  .swatch input[type=color] {
+    width: 100%; height: 100%; border: none; padding: 0;
+    background: none; cursor: pointer;
+  }
+  .hex {
+    font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--line); border-radius: 7px;
+    padding: 7px 9px; width: 100px; text-align: center;
+  }
+  input[type=range] {
+    -webkit-appearance: none; width: 100%; height: 4px;
+    background: var(--line); border-radius: 2px; outline: none;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 15px; height: 15px;
+    border-radius: 50%; background: var(--text); cursor: pointer;
+  }
+  .lv { font: 13px ui-monospace, Menlo, monospace; color: var(--dim); text-align: right; }
+
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 16px; }
+  .log {
+    background: #101216; border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 12px; height: 118px; overflow-y: auto;
+    font: 12px ui-monospace, Menlo, monospace; color: #9aa3b6;
+    white-space: pre-wrap;
+  }
+  .hint {
+    margin-top: 18px; padding: 12px 14px;
+    border-left: 3px solid var(--warn); background: #221f16;
+    border-radius: 0 8px 8px 0; color: #d6c9a8; font-size: 12.5px;
+  }
+  .hint b { color: #f2d99a; }
+</style>
+</head>
+<body>
+
+<h1>monome arc 4 · 颜色调节</h1>
+<div class="sub">直接通过串口发送 iii Lua 命令，改动即时反映到灯环</div>
+
+<div class="bar">
+  <button id="connect" class="primary">连接 arc</button>
+  <span class="dot" id="dot"></span>
+  <span class="status" id="status">未连接</span>
+</div>
+
+<div class="hint" id="frameWarn" style="display:none; border-left-color:#f87171; background:#2a1717; color:#f3c6c6;">
+  <b>当前页面被嵌在预览面板/iframe 里，浏览器禁止它使用串口。</b><br>
+  <span id="frameReason"></span>
+  <button id="openNew" class="primary" style="margin-top:8px;">在独立窗口打开</button>
+</div>
+
+<div id="rings"></div>
+
+<div class="actions">
+  <button id="allSame">全部用环 1 的颜色</button>
+  <button id="testLevels">16 级亮度测试</button>
+  <button id="saveTheme">保存为开机主题色</button>
+  <button id="blackout">全灭</button>
+</div>
+
+<div class="log" id="log"></div>
+
+<div class="hint">
+  <b>第一次用：</b>arc 必须处于 <b>iii 模式</b>（按住任意编码器再插 USB 切换；开机动画为波纹=iii，彗星=arc）。<br>
+  如果连接时提示“无法打开”，通常是 <b>serialosc 占着串口</b>：调色前在终端执行 <code>brew services stop serialosc</code>，调完再 <code>brew services start serialosc</code>。<br>
+  需要 Chrome 或 Edge（Safari 不支持 Web Serial）。
+</div>
+
+<script>
+const N = 4;                    // arc 4 = 4 个环
+const MAX_LEVEL = 15;
+const LOG_MAX = 200;
+
+const state = {
+  port: null,
+  writer: null,
+  reader: null,
+  connected: false,
+  handshakeOK: false,
+  rings: Array.from({ length: N }, (_, i) => ({
+    color: ["#ff3b30", "#34d399", "#3b82f6", "#fbbf24"][i],
+    level: 12,
+  })),
+};
+
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  logEl.textContent += `[${t}] ${msg}\n`;
+  const lines = logEl.textContent.split("\n");
+  if (lines.length > LOG_MAX) logEl.textContent = lines.slice(-LOG_MAX).join("\n");
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// 设备回传的原始输出（不打断行）
+function logRaw(text) {
+  const clean = text.replace(/\r/g, "").trim();
+  if (!clean) return;
+  logEl.textContent += `    ← ${clean}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+  if (/v\d+\.\d+\.\d+/i.test(clean) || /arc_count|iii/i.test(clean)) {
+    state.handshakeOK = true;
+  }
+}
+
+function setStatus(text, on) {
+  $("status").textContent = text;
+  $("dot").classList.toggle("on", !!on);
+}
+
+// ---------- 运行环境自检 ----------
+// Web Serial 在 iframe 里会被 Permissions Policy 拦掉
+// （报错 "Access to the feature serial is disallowed by permissions policy"），
+// WorkBuddy 的预览面板、各种内置浏览器面板都属于这种情况。
+function checkEnv() {
+  const inFrame = (() => { try { return window.self !== window.top; } catch (_) { return true; } })();
+  let policyBlocked = false;
+  try {
+    policyBlocked = !!(document.featurePolicy && !document.featurePolicy.allowsFeature("serial"));
+  } catch (_) {}
+  if (inFrame || policyBlocked) {
+    $("frameWarn").style.display = "block";
+    $("frameReason").textContent = inFrame
+      ? "页面运行在 iframe 中（预览面板），串口特性被父页面策略禁用。"
+      : "浏览器 Permissions Policy 禁止了 serial 特性。";
+    $("connect").disabled = true;
+    setStatus("需在独立窗口打开", false);
+    return false;
+  }
+  return true;
+}
+
+$("openNew").addEventListener("click", () => window.open(location.href, "_blank"));
+
+// ---------- 串口写入（串行队列，避免并发写）----------
+let writeChain = Promise.resolve();
+
+function send(code) {
+  if (!state.connected || !state.writer) return;
+  const line = code + "\n";
+  writeChain = writeChain
+    .then(() => state.writer.write(new TextEncoder().encode(line)))
+    .catch((e) => log("写入失败: " + e.message));
+  log("→ " + code);
+}
+
+// ---------- 命令生成 ----------
+const hexToU32 = (hex) => parseInt(hex.replace("#", ""), 16);
+
+function ringColorCmd(i) {
+  return `arc_ring_color(${i + 1}, 0x${hexToU32(state.rings[i].color).toString(16).padStart(6, "0").toUpperCase()})`;
+}
+
+function applyRing(i, withRefresh = true) {
+  const cmds = [ringColorCmd(i)];
+  if (withRefresh) cmds.push("arc_refresh_now()");
+  send(cmds.join(" "));
+}
+
+function applyAll() {
+  const cmds = state.rings.map((_, i) => ringColorCmd(i));
+  cmds.push(`arc_led_all(${state.rings[0].level})`);
+  cmds.push("arc_refresh_now()");
+  send(cmds.join(" "));
+}
+
+// ---------- UI ----------
+function buildRings() {
+  const wrap = $("rings");
+  state.rings.forEach((r, i) => {
+    const el = document.createElement("div");
+    el.className = "ring";
+    el.innerHTML = `
+      <div class="name">环 ${i + 1}</div>
+      <label class="swatch"><input type="color" value="${r.color}"></label>
+      <input class="hex" value="${r.color.toUpperCase()}" maxlength="7">
+      <input type="range" min="0" max="${MAX_LEVEL}" value="${r.level}">
+      <div class="lv">${r.level}</div>`;
+    const color = el.querySelector('input[type=color]');
+    const hex = el.querySelector(".hex");
+    const range = el.querySelector('input[type=range]');
+    const lv = el.querySelector(".lv");
+
+    color.addEventListener("input", () => {
+      r.color = color.value;
+      hex.value = color.value.toUpperCase();
+      applyRing(i, false);
+      // 颜色命令每 60ms 最多一次，避免 serial 缓冲堆积
+      scheduleRefresh();
+    });
+
+    hex.addEventListener("change", () => {
+      let v = hex.value.trim();
+      if (!v.startsWith("#")) v = "#" + v;
+      if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+        r.color = v.toLowerCase();
+        color.value = r.color;
+        hex.value = r.color.toUpperCase();
+        applyRing(i);
+      } else {
+        hex.value = r.color.toUpperCase();
+        log("颜色格式不对，应为 #RRGGBB");
+      }
+    });
+
+    range.addEventListener("input", () => {
+      r.level = +range.value;
+      lv.textContent = r.level;
+      send(`arc_led_all(${r.level}) arc_refresh_now()`);
+    });
+
+    wrap.appendChild(el);
+  });
+}
+
+let refreshTimer = null;
+function scheduleRefresh() {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    send("arc_refresh_now()");
+  }, 60);
+}
+
+// ---------- 读取设备输出（用于确认模式 / 看脚本报错）----------
+async function startReading(port) {
+  const decoder = new TextDecoder();
+  while (state.connected && port.readable) {
+    let reader;
+    try {
+      reader = port.readable.getReader();
+      state.reader = reader;
+    } catch (e) {
+      log("读取通道启动失败: " + e.message);
+      return;
+    }
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) logRaw(decoder.decode(value, { stream: true }));
+      }
+    } catch (e) {
+      // 断开端口时会抛错，属正常
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+      state.reader = null;
+    }
+    // 读流结束（设备重启/拔线）：界面必须如实反映，否则会误以为还连着
+    if (state.connected) {
+      log("设备已断开（USB 拔出或设备重启）");
+      await markDisconnected();
+    }
+  }
+}
+
+// USB 事件的兜底：拔线 / 切换模式重启都会触发
+if ("serial" in navigator) {
+  navigator.serial.addEventListener("disconnect", (e) => {
+    if (state.port && e.target === state.port) markDisconnected();
+  });
+}
+
+async function markDisconnected() {
+  state.connected = false;
+  try { if (state.writer) { state.writer.releaseLock(); state.writer = null; } } catch (_) {}
+  state.port = null;
+  $("connect").textContent = "连接 arc";
+  $("connect").classList.add("primary");
+  setStatus("已断开（拔插或设备重启后会这样）", false);
+}
+
+// ---------- 连接 ----------
+async function connect() {
+  if (!("serial" in navigator)) {
+    log("这个浏览器不支持 Web Serial，请用 Chrome 或 Edge");
+    return;
+  }
+  if (!checkEnv()) {
+    log("当前页面在 iframe 里，串口被拦；点上方「在独立窗口打开」再连");
+    return;
+  }
+  log("正在请求串口权限（浏览器会弹出设备选择框）…");
+  try {
+    const port = await navigator.serial.requestPort();
+    log("已选中设备，正在打开串口…");
+    await port.open({ baudRate: 115200 });
+    state.port = port;
+    state.writer = port.writable.getWriter();
+    state.connected = true;
+    state.handshakeOK = false;
+    $("connect").textContent = "断开";
+    $("connect").classList.remove("primary");
+    setStatus("已连接", true);
+    log("串口已打开 115200 8N1");
+
+    startReading(port);
+
+    // 握手：iii 模式会执行 Lua 并回传输出；arc 模式只吃串口不回应
+    send("print(iii_version)");
+    setTimeout(() => {
+      if (!state.connected) return;
+      if (state.handshakeOK) {
+        log("✓ 设备已响应，iii 模式确认");
+        applyAll();
+      } else {
+        log("⚠ 2 秒内没有收到设备响应");
+        log("   串口是通的，但 arc 很可能不在 iii 模式（arc 模式不执行 Lua）");
+        log("   按住任意编码器插 USB，约 1 秒后松手；开机动画波纹 = iii，彗星 = arc");
+        setStatus("已连接（无响应，可能不在 iii 模式）", true);
+      }
+    }, 2000);
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    log("打开失败: " + msg);
+    if (/access denied|failed to open|NotFoundError|NetworkError/i.test(msg)) {
+      log("   常见原因：串口被 serialosc 占用 → brew services stop serialosc");
+      log("   或在 edge://settings/content/serialPorts 里确认该站点权限未被拒绝");
+    }
+    setStatus("连接失败", false);
+  }
+}
+
+async function disconnect() {
+  state.connected = false;
+  try { if (state.reader) await state.reader.cancel(); } catch (_) {}
+  try { if (state.writer) state.writer.releaseLock(); } catch (_) {}
+  state.writer = null;
+  try { if (state.port) await state.port.close(); } catch (e) { log("断开时出错: " + e.message); }
+  state.port = null;
+  $("connect").textContent = "连接 arc";
+  $("connect").classList.add("primary");
+  setStatus("未连接", false);
+}
+
+$("connect").addEventListener("click", async () => {
+  state.connected ? await disconnect() : await connect();
+});
+
+$("allSame").addEventListener("click", () => {
+  const c = state.rings[0].color;
+  state.rings.forEach((r) => (r.color = c));
+  document.querySelectorAll('input[type=color]').forEach((el) => (el.value = c));
+  document.querySelectorAll(".hex").forEach((el) => (el.value = c.toUpperCase()));
+  applyAll();
+});
+
+$("testLevels").addEventListener("click", () => {
+  // 每环用它自己的颜色显示 16 级亮度梯度，用来判断低亮度下的偏色
+  send("arc_test_levels()");
+  log("16 级亮度梯度已发送（按任意键或再次调节可覆盖）");
+});
+
+$("saveTheme").addEventListener("click", () => {
+  const c = hexToU32(state.rings[0].color);
+  const r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+  send(`arc_theme_color(${r}, ${g}, ${b})`);
+  log(`主题色已保存为 #${c.toString(16).padStart(6, "0").toUpperCase()}（断电保留）`);
+});
+
+$("blackout").addEventListener("click", () => {
+  send("arc_led_all(0) arc_refresh_now()");
+});
+
+buildRings();
+checkEnv();
+log("就绪。点「连接 arc」选择设备（通常叫 cu.usbmodemm…）");
+</script>
+</body>
+</html>

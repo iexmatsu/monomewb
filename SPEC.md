@@ -503,7 +503,7 @@ WorkbuddyKeyboard/
       interactive.py      # MonomeConnection（发现 + 发帧 + 监听按键）
       session_switch.py   # CDP 会话切换/语音/发送/停止 + 熔断器
       session_sync.py     # CDP 会话列表同步
-      tray.py             # Windows 系统托盘（启动/停止/重启 Daemon）
+      tray.py             # 系统托盘（设备状态显示 + 启动/停止 Daemon）
       tts.py              # SAPI 离线中文朗读
   tests/
     test_model.py
@@ -748,6 +748,25 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
   焦点列是空列 = 新建任务（等价 grid 空列 y0~3）。
 - grid 按列 select 时巡航焦点跟随（`CruiseController.sync_focus`）。
 - 巡航数据来源 = daemon 已有的 `store.tasks`（无需额外 CDP）；按下才走 CDP（后台 worker）。
+- **环亮度曲线（v2.16）**：monome 硬件只有 16 级亮度，且**低段（1~4）在 LED 上的
+  感知差异非常小**——而 monomewb 的水波恰好落在这个区间，用户实测「16 级差异没拉开，
+  arc 上看不出起伏」。`arc.ring_level()` 做一次固定表重映射（`_RING_CURVE`）：
+  低段斜率放大到 1.5 倍、高段压缩到 8..15，
+  - `QUEUED`/`ERROR` 水波 1~4 → **2~6**（起伏明显）
+  - `WORKING` 跑马灯 6~12 → 9~13（仍有 5 级对比）
+  - `DONE` 呼吸 4~15 → 6~15（呼吸完整）
+  - `BLOCKED` 闪烁 0/15 → 0/15（不变）
+  端点与单调性保持不变（`ring_level(0)=0`、`ring_level(15)=15`、单调不减）。
+  这层**只作用于 arc 环**，grid 仍是原始亮度（方灯感知本就好，且低段抬亮会削弱状态区分）。
+  `MONOMEWB_RING_CURVE=linear` 可关闭，回到与 grid 逐格相同的线性值。
+- **水波单独铺开（v2.17）**：对照实验（grid 与 arc 同时显示 0..15 梯度）确认
+  **grid 的 16 级过渡正常，arc 不正常**，且用户反馈「刷固件前水波可见、刷后不可见」——
+  定位为 **geekdynake v1.1.0 固件重写 RGB LED 驱动导致亮度表变化**：低段（0~2）
+  **不单调**（最暗的反而比次暗的亮）、高段（9~15）饱和。
+  `arc_test_levels()` 是固件内部函数，电脑侧无法修改；只能在发送端绕开。
+  `arc_level(state, raw)` 作为**唯一换算入口**：水波走 `_wave_level()`
+  把输入 1..4 **线性铺到 3..9**（避开固件的乱区与饱和区，对比度从 3 级提升到 6 级），
+  其余状态走 `ring_level()` 的整表映射。渲染循环里不再散落 if/else。
 
 ### 14.4 回答滚轮（ring 1，v1.8）
 
@@ -879,3 +898,7 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 2.13 | 2026-10-18 | **修复 arc 与 grid 不同步**（14.3/14.10）：①**热插拔**——daemon 原来只在启动时探测一次 arc，启动时没插就永久跳过（本次实测日志从未出现 `arc 已连接`），改为每 5s 重试；②**状态同源**——ring 0 改用 `effective_state`（原先直接用 `task.state`，暂停/空闲宽限期与 grid 不一致）；③**选中标记**——选中段中间 2 颗恒亮 15（与 grid 3.6 一致），焦点游标因此从中间 2 颗移到**两端 2 颗**避免语义冲突；④**端口保活**——`/sys/port` 与 `/sys/prefix` 每 10s 重发，防旋钮事件静默丢失 |
 | 2.14 | 2026-10-18 | **修复「grid/arc 控制 WorkBuddy 失效」**（11.3）：根因是 `urllib` 读系统代理——macOS 系统代理为 `127.0.0.1:3213` 且例外列表不含回环地址，终端进程有 `http_proxy` 环境变量而 launchd 启动的 daemon 没有，于是**同一脚本终端 20/20 成功、daemon 每次 `Remote end closed connection without response`**，daemon 卡在「CDP 熔断冷却中」。修复：`/json` 探测与 target 枚举改用 `http.client` 直连回环（彻底不碰代理），target id 缓存 60s（多数调用不再打 HTTP），连接失败清缓存重试一次；daemon 的会话同步不再用吞异常的 `sync_from_cdp`，改为直接调 `list_conversations` 并按 30s 限流打印真实错误（此前 CDP 挂掉时日志毫无线索） |
 | 2.15 | 2026-10-18 | **修复水波纹帧率低（macOS 10.9fps）**（3.5）：①加帧率诊断（每 10s 打印 fps / 帧耗时 / 渲染+发送 / 睡眠超时）后实测 **10.9 fps / 目标 30**，帧耗时仅 15ms 但 **`sleep` 超出 58ms/帧**——launchd 启动的后台进程被内核 **timer coalescing** 合并定时器（终端里同代码只超 3~4ms）；`NSProcessInfo.beginActivity` 的 assertion 已注册（`pmset` 可见）仍无效，QoS 提到 USER_INTERACTIVE 也无效，只有忙等能打满。②主循环改自适应等待：默认 sleep + EMA 动态补偿系统超时；检测到单次超时 >20ms 自动切忙等并在日志提示；LaunchAgent 加 `ProcessType=Interactive` 从源头解除限制。③**grid/arc 事件 socket 改 `setblocking(False)`**——原来 `settimeout(0.005)` 让每帧排空固定白等 5ms×2，帧耗时 17.4ms 中只有 0.6ms 是真正渲染+发送。修复后帧耗时 5.2ms、帧率 **30.0fps** |
+| 2.16 | 2026-10-18 | **修复 arc 上「16 级亮度差异没拉开」**（14.3）：硬件只有 16 级亮度，低段 1~4 的 LED 感知差异极小，而水波正好用这段，导致 arc 环上看不出起伏。新增 `arc.ring_level()` 固定表重映射（低段 ×1.5、高段压到 8..15）：QUEUED 水波 1~4→2~6、WORKING 6~12→9~13、DONE 4~15→6~15、BLOCKED 0/15 不变，端点与单调性保持。**只作用于 arc**（grid 保持原始亮度）；`MONOMEWB_RING_CURVE=linear` 可关闭 |
+| 2.17 | 2026-10-18 | **arc 水波单独铺开**（14.3）：对照实验（grid/arc 同时显示 0..15 梯度）证实 grid 过渡正常、arc 不正常；用户指出「刷 geekdynake 固件前水波可见、刷后不可见」→ 定位为**固件重写 RGB LED 驱动后亮度表变化**：低段 0~2 **不单调**（最暗比次暗亮）、高段 9~15 饱和。`arc_test_levels()` 是固件函数无法修改，改在发送端绕开：水波改用 `_wave_level()` 把 1..4 线性铺到 **3..9**（对比度 3 级→6 级），其余状态仍走 `ring_level` |
+| 2.18 | 2026-10-18 | **arc.py 清理**：删除死代码 `SEG_EMPTY_BRIGHT`（全项目零引用）；修正两处已过时的注释（`FOCUS_BRIGHT` 仍写"中间 2 颗"、`_RING_CURVE` 仍写"QUEUED 1~4→2~6"）；补模块与 `render_cruise_ring` 文档（亮度不再是逐点透传）；新增 `arc_level(state, raw)` 统一换算入口，把「哪个状态走哪条映射」从渲染循环里收拢；修 `MONOMEWB_RING_CURVE=linear` **不能关闭水波映射**的缺陷（设置形同虚设）。行为与 v2.17 一致，308 测试通过 |
+| 2.19 | 2026-10-18 | **托盘显示设备连接状态**：daemon 每 5 秒把 grid/arc 的连接信息（id / type / dev_port）原子写入 `~/.workbuddy/monomewb-devices.json`（临时文件 + `os.replace`）；托盘读该文件，右键菜单顶部两行显示 `grid monome 128 ✓ :14381`、`arc monome arc G ✓ :12308`，tooltip 显示 `grid ✓ arc ✓`，**图标三态**（绿=齐全 / 琥珀=有设备断开 / 灰=daemon 未跑）。文件超过 12 秒没更新视为过期（daemon 卡死或退出），避免显示过期的“已连接”。两个进程通过文件通信而非 IPC，避免引入端口/协议负担 |

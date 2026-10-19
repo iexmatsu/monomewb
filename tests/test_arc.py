@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from monomewb.arc import (
-    COLS, RING_LEDS, SEG_LEDS, FOCUS_BRIGHT,
+    COLS, RING_LEDS, SEG_LEDS, FOCUS_BRIGHT, ring_level, _wave_level, arc_level,
     CruiseController, render_cruise_ring,
     ScrollController, ApprovalController,
     render_scroll_ring, render_approval_ring, render_subagent_ring,
 )
-from monomewb.grid import status_brightness, GridState, SELECT_BRIGHT
+from monomewb.grid import status_brightness, GridState, SELECT_BRIGHT, effective_state
 from monomewb.model import Task, TaskState
 
 
@@ -38,8 +38,11 @@ def test_render_cruise_ring_mirrors_grid_frame_exactly():
         g.render_frame([x for x in tasks if x is not None], t)
         ring = render_cruise_ring(tasks, focus=focus, t=t)
         for seg in range(COLS):
+            task = tasks[seg]
+            st = effective_state(task) if task is not None else None
             for k in range(SEG_LEDS):
-                expect = g.levels[k][seg]
+                gv = g.levels[k][seg]
+                expect = arc_level(st, gv) if st is not None else 0
                 if seg == focus and k in (0, SEG_LEDS - 1):
                     expect = FOCUS_BRIGHT
                 assert ring[seg * SEG_LEDS + k] == expect, (t, seg, k)
@@ -63,8 +66,8 @@ def test_render_cruise_ring_focus_marker_on_both_ends():
     assert ring[fstart] == FOCUS_BRIGHT
     assert ring[fstart + SEG_LEDS - 1] == FOCUS_BRIGHT
     # 中间 2 颗仍是 QUEUED 水波（1~4），未被游标盖住
-    assert ring[fstart + 1] == status_brightness(TaskState.QUEUED, 1, 5, t)
-    assert ring[fstart + 2] == status_brightness(TaskState.QUEUED, 2, 5, t)
+    assert ring[fstart + 1] == _wave_level(status_brightness(TaskState.QUEUED, 1, 5, t))
+    assert ring[fstart + 2] == _wave_level(status_brightness(TaskState.QUEUED, 2, 5, t))
     assert ring[fstart + 1] < FOCUS_BRIGHT
     # 非焦点段没有满亮游标
     assert all(v < FOCUS_BRIGHT for v in ring[:fstart])
@@ -90,7 +93,7 @@ def test_render_cruise_ring_paused_task_matches_grid_idle():
     task = Task(id="1", label="t", progress=0, state=TaskState.WORKING, paused=True)
     ring = render_cruise_ring([task] + [None] * 15, focus=15, t=0.5)
     for k in range(SEG_LEDS):
-        assert ring[k] == status_brightness(TaskState.QUEUED, k, 0, 0.5)
+        assert ring[k] == _wave_level(status_brightness(TaskState.QUEUED, k, 0, 0.5))
 
 
 def test_render_cruise_ring_empty_segment_dark():
@@ -294,3 +297,50 @@ def test_windowed_view():
     # 尾部不足 16 个时按实际数量返回（空列由 to_cols 补 None）
     assert [t.id for t in windowed(tasks, 18)] == ["t18", "t19"]
     assert windowed(tasks, 0) == tasks[:16]
+
+
+# ---------- 环亮度曲线（v2.16）----------
+
+def test_ring_level_lifts_low_end():
+    """低段（水波所在区间）必须被拉开，否则 arc 上看不出起伏。"""
+    assert ring_level(0) == 0
+    # 水波区间 1~4 至少要有 4 级跨度（原先是 1..4 共 3 级且偏暗）
+    low = [ring_level(v) for v in range(1, 5)]
+    assert low[0] >= 2, low
+    assert low[-1] >= 6, low
+    assert low == sorted(low), "必须单调不减"
+    assert len(set(low)) == len(low), "水波这几级要互不相同"
+
+
+def test_ring_level_keeps_endpoints_and_range():
+    assert ring_level(0) == 0
+    assert ring_level(15) == 15
+    assert all(0 <= ring_level(v) <= 15 for v in range(16))
+    # 单调不减，保证动画不会忽明忽暗地反转
+    vals = [ring_level(v) for v in range(16)]
+    assert vals == sorted(vals)
+
+
+def test_wave_level_spreads_low_range():
+    """水波必须铺开到 _WAVE_OUT，且四级互不相同（否则环上看不出流动）。"""
+    from monomewb.arc import _WAVE_IN, _WAVE_OUT
+    lo, hi = _WAVE_IN
+    vals = [_wave_level(v) for v in range(lo, hi + 1)]
+    assert vals[0] == _WAVE_OUT[0]
+    assert vals[-1] == _WAVE_OUT[1]
+    assert len(set(vals)) == len(vals), vals          # 四级各不相同
+    assert vals == sorted(vals)                       # 单调
+    # 对比度至少 5 级（原来 1~4 只有 3 级差）
+    assert vals[-1] - vals[0] >= 5
+
+
+def test_linear_switch_disables_all_remap(monkeypatch):
+    """MONOMEWB_RING_CURVE=linear 必须把水波映射也一起关掉（否则设置形同虚设）。"""
+    import monomewb.arc as arc
+    monkeypatch.setattr(arc, "_RING_CURVE_ON", False)
+    # 水波：不再铺开，原样透传
+    assert arc.arc_level(TaskState.QUEUED, 3) == 3
+    # 其余状态：整表关闭，原样透传
+    assert arc.arc_level(TaskState.WORKING, 9) == 9
+    # 越界仍要钳制
+    assert arc.arc_level(TaskState.WORKING, 99) == 15

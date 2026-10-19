@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import queue
 import sys
@@ -46,6 +47,11 @@ STATE_PATH = os.environ.get(
     "MONOMEWB_STATE_PATH",
     os.path.expanduser("~/.workbuddy/monomewb-state.json"),
 )
+# 设备连接状态（供托盘读取，见 _publish_devices）
+DEVICES_PATH = os.environ.get(
+    "MONOMEWB_DEVICES_PATH",
+    os.path.expanduser("~/.workbuddy/monomewb-devices.json"),
+)
 POLL_INTERVAL = float(os.environ.get("MONOMEWB_POLL_INTERVAL", "0.1"))
 # 推帧帧率：动画（尤其水波流动、ERROR 快闪、THINKING 随机亮灭）的平滑度由它决定。
 # 30fps 下每帧 33ms，serialosc OSC 流量约 60 msg/s（每帧 2 个 quad map），实测无压力。
@@ -61,6 +67,9 @@ VIEW_SYNC_INTERVAL = float(os.environ.get("MONOMEWB_VIEW_SYNC_INTERVAL", "2.0"))
 # 发现超时取短值：本地回环 UDP 通常 <10ms 应答，超时太长会拖慢渲染主循环。
 ARC_RETRY_INTERVAL = float(os.environ.get("MONOMEWB_ARC_RETRY_INTERVAL", "5.0"))
 ARC_DISCOVER_TIMEOUT = float(os.environ.get("MONOMEWB_ARC_DISCOVER_TIMEOUT", "0.35"))
+# 设备连接状态的发布间隔（秒）：托盘靠它显示 grid/arc 是否在线，
+# 也用 updated 时间戳判断 daemon 是否还活着（v2.19）
+DEVICE_PUBLISH_INTERVAL = float(os.environ.get("MONOMEWB_DEVICE_PUBLISH", "5.0"))
 # /sys/port 重声明间隔（秒）：serialosc 的按键端口注册会被设备重枚举、
 # serialoscd 重启或其他客户端抢占而失效（LED 仍正常 → 症状是「灯亮但按键全无反应」）。
 # 定期重发，几秒内自愈。
@@ -418,6 +427,8 @@ def _raise_thread_qos() -> None:
 
     非 macOS 或调用失败时静默跳过（Windows 无此机制，本来就不受影响）。
     """
+    if sys.platform != "darwin":
+        return  # Windows / Linux 没有这个机制，直接跳过，不打印噪音
     try:
         import ctypes
 
@@ -433,6 +444,42 @@ def _raise_thread_qos() -> None:
             print(f"[daemon] QoS 提升返回 {rc}（忽略）", flush=True)
     except Exception as e:  # noqa: BLE001 - 非 macOS / 调用失败都不影响主功能
         print(f"[daemon] QoS 提升失败（忽略）: {e}", flush=True)
+
+
+def _publish_devices(conn, arc) -> None:
+    """把 grid / arc 的连接状态写到小文件，供托盘显示（v2.19）。
+
+    托盘和 daemon 是两个进程，拿不到对方的对象，所以用一个 JSON 文件传递：
+    daemon 写、托盘每秒读。`updated` 让托盘能判断 daemon 是否还活着
+    （超过一定时间没更新 = daemon 卡死或已退出）。
+
+    写入走「临时文件 + os.replace」的原子替换，避免托盘读到半截 JSON。
+    """
+    data = {
+        "updated": time.time(),
+        "pid": os.getpid(),
+        "grid": None,
+        "arc": None,
+    }
+    if conn is not None:
+        data["grid"] = {
+            "id": conn.dev_id,
+            "type": conn.dev_type,
+            "port": conn.dev_port,
+        }
+    if arc is not None:
+        data["arc"] = {
+            "id": arc.dev_id,
+            "type": arc.dev_type,
+            "port": arc.dev_port,
+        }
+    try:
+        tmp = DEVICES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, DEVICES_PATH)
+    except Exception:  # noqa: BLE001 - 状态发布失败不影响主链路
+        pass
 
 
 def run() -> None:
@@ -521,12 +568,18 @@ def run() -> None:
                 f"[daemon] arc 已连接: {a.dev_id} {a.dev_type} dev_port={a.dev_port}",
                 flush=True,
             )
+            _publish_devices(conn, arc)
         except Exception as e:  # noqa: BLE001 - arc 是可选设备
             arc = None
+            _publish_devices(conn, arc)
             if not arc_retry_logged:
                 arc_retry_logged = True
-                print(f"[daemon] 未发现 arc（每 {ARC_RETRY_INTERVAL:.0f}s 重试）: {e}",
-                      flush=True)
+                print(
+                    f"[daemon] 未发现 arc（每 {ARC_RETRY_INTERVAL:.0f}s 重试）: {e}\n"
+                    f"         如果 arc 切到了 iii 模式，这是正常的——iii 模式下"
+                    f" serialosc 看不到设备；切回 arc 模式后会自动接上。",
+                    flush=True,
+                )
 
     try_connect_arc()
 
@@ -656,6 +709,7 @@ def run() -> None:
     last_view_sync = 0.0
     last_port_assert = 0.0
     last_arc_retry = 0.0
+    last_dev_publish = 0.0
     last_drop_log = 0.0  # 异常按键日志限流（避免噪声持续时刷屏）
     last_states: dict[str, TaskState] = {}  # 任务状态快照，检测 working→queued
     # 帧率诊断（v2.15）：实测 fps 与每帧耗时，用于判断「水波纹不流畅」是
@@ -727,6 +781,11 @@ def run() -> None:
             if arc is None and frame_start - last_arc_retry >= ARC_RETRY_INTERVAL:
                 last_arc_retry = frame_start
                 try_connect_arc()
+
+            # 1.9 设备状态定期发布（供托盘显示；updated 时间戳也用来判断 daemon 是否存活）
+            if frame_start - last_dev_publish >= DEVICE_PUBLISH_INTERVAL:
+                last_dev_publish = frame_start
+                _publish_devices(conn, arc)
 
             # 2. 按帧率渲染（含动画）并推送
             _t_render = time.monotonic()

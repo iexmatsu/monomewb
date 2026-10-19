@@ -10,8 +10,9 @@
 设计定位（与 grid 互补）：
 - grid = 离散状态总览 + 点按；arc = 循环浏览 + 连续调节 + 环形进度。
 - ring 0 = 会话巡航环：grid 的 16 列映射为 16 段（每段 4 颗 LED），
-  段的 4 颗 LED 逐点镜像 grid 该列状态区的 4 格动画（同一 status_brightness），
-  亮游标 = 巡航焦点；
+  段的 4 颗 LED 与 grid 该列状态区的 4 格动画**同源同相**（都基于
+  `status_brightness`），亮度再经 `arc_level()` 换算（固件的 16 级低段
+  不可靠，需要铺开，详见该函数）；亮游标 = 巡航焦点；
   转动旋钮 0 移动焦点，按下切入该会话（等价 grid 按列 select）。
 - ring 1 = 回答滚轮：转动滚动当前会话的对话视图（.cr-message-list），
   按下跳到底部；环上亮窗 = 视口在全文中的位置与比例。
@@ -26,6 +27,7 @@
 from __future__ import annotations
 
 import math
+import os
 import socket
 import time
 
@@ -41,10 +43,68 @@ RING_LEDS = 64          # 每环 LED 数
 COLS = 16               # grid 列数 = 巡航段数
 SEG_LEDS = RING_LEDS // COLS  # 每段 LED 数（4）
 
-# 焦点游标亮度（盖在段动画之上；焦点段中间 2 颗满亮常亮）
+# 焦点游标亮度：盖在该段两端（k=0 / k=3）上常亮，表示旋钮 0 的当前指向。
+# 中间两颗留给「选中列标记」，两者位置分开才不互相遮挡（见 SPEC 14.3）。
 FOCUS_BRIGHT = 15
 
-SEG_EMPTY_BRIGHT = 0  # 空段 = 灭
+# 环亮度整表映射（v2.16）：
+# monome 只有 16 级亮度，grid 的动画值直接发到环上时，低段差异在环形灯上偏弱。
+# 这里做一次固定表重映射（低段斜率放大、高段压到 8..15）。
+# 注意：**QUEUED / ERROR 的水波不走这张表**——它们有专门的 _wave_level()
+# （固件低段不单调，需要单独铺开到中段），见下方 v2.17 说明。
+#   THINKING 随机亮灭 0~8  → 0~10
+#   WORKING 跑马灯 6~12    → 9~13（仍有 5 级对比）
+#   DONE    呼吸  4~15     → 6~15（呼吸完整）
+#   BLOCKED 闪烁  0/15     → 0/15（不变）
+# 端点与单调性保持不变。
+# 环境变量 MONOMEWB_RING_CURVE=linear 可整体关闭（水波映射一并关闭）。
+_RING_CURVE = (0, 2, 3, 5, 6, 8, 9, 9, 10, 11, 12, 12, 13, 14, 15, 15)
+_RING_CURVE_ON = os.environ.get("MONOMEWB_RING_CURVE", "boost").lower() != "linear"
+
+
+def _clamp15(v: int) -> int:
+    return 0 if v < 0 else (15 if v > 15 else v)
+
+
+# 水波区间单独铺开（v2.17）：
+# geekdynake 固件为 RGB LED 重写了驱动，实测 16 级亮度**低段不单调**
+# （最暗的反而比次暗的亮）、高段又饱和，导致 monomewb 的 QUEUED 水波
+# （原本只有 1~4 三级差）在环上几乎看不出流动。
+# 把输入 1..4 线性铺到输出 3..9：避开 0~2 的乱区和 10~15 的饱和区，
+# 对比度从 3 级提到 6 级。
+# _WAVE_IN 必须与 grid.py 的 _ANIMATION[QUEUED] = ("noise", 1, 4, ...) 保持一致，
+# 那边改了这里要跟着改（有测试守护：test_wave_level_spreads_low_range）。
+_WAVE_IN = (1, 4)
+_WAVE_OUT = (3, 9)
+
+
+def _wave_level(raw: int) -> int:
+    """把水波原始亮度（1~4）铺开到 _WAVE_OUT 区间。"""
+    if not _RING_CURVE_ON:
+        return _clamp15(raw)
+    lo, hi = _WAVE_IN
+    olo, ohi = _WAVE_OUT
+    if raw <= lo:
+        return olo
+    if raw >= hi:
+        return ohi
+    return olo + round((raw - lo) * (ohi - olo) / (hi - lo))
+
+
+def ring_level(v: int) -> int:
+    """整表映射：grid 的 0–15 亮度 → 环上输出（水波不用这个，见 arc_level）。"""
+    v = _clamp15(v)
+    return _RING_CURVE[v] if _RING_CURVE_ON else v
+
+
+def arc_level(state: TaskState, raw: int) -> int:
+    """统一的换算入口：状态亮度 → 环上实际输出。
+
+    把「哪个状态走哪条映射」集中在这里，渲染循环里不再散落 if/else。
+    """
+    if state in (TaskState.QUEUED, TaskState.ERROR):
+        return _wave_level(raw)   # 水波：单独铺开，避开固件坏区
+    return ring_level(raw)        # 其余状态：整表映射
 
 
 def render_cruise_ring(
@@ -68,17 +128,20 @@ def render_cruise_ring(
       y=1/y=2 标记完全一致。
     - 焦点游标改到**两端**（k=0, k=3）：中间已被选中标记占用，
       同位置会无法区分"选中"和"旋钮指针"。
+
+    v2.16/v2.17：亮度不再直接透传，统一经 `arc_level(state, raw)` 换算——
+    水波单独铺开到中段，其余状态走整表曲线（原因见该函数上方注释）。
     """
     ring = [0] * RING_LEDS
     for seg in range(COLS):
         task = col_tasks[seg] if seg < len(col_tasks) else None
         start = seg * SEG_LEDS
         if task is None:
-            continue  # 空段灭（ring 已初始化为 0）
+            continue  # 空段保持灭（ring 已初始化为 0）
         state = effective_state(task)
         for k in range(SEG_LEDS):
             # LED k ↔ grid 状态区第 k 行（y=k），列 = seg
-            ring[start + k] = status_brightness(state, k, seg, t)
+            ring[start + k] = arc_level(state, status_brightness(state, k, seg, t))
         # 选中列标记：与 grid 的 y=1/y=2 恒亮保持一致
         if task.selected:
             for k in SELECT_MARK_ROWS:

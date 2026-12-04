@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -62,17 +63,38 @@ SAY_RATE = int(os.environ.get("MONOMEWB_SAY_RATE", "600"))
 
 # ---------- 文本提取（纯逻辑，可测）----------
 
+def _is_lead_in(text: str) -> bool:
+    """判断一段 assistant 文本是不是「过渡引子」而不是正文（v2.20）。
+
+    WorkBuddy 的一次回答通常由若干条 assistant 消息组成：
+    中间夹着「让我先看看…」「接下来检查…：」这类引子，最后才是完整回答。
+    引子的共同特征：**很短、且以冒号结尾**（引出下一步动作）。
+    朗读时这些引子是噪音，实测用户要的是完整正文。
+
+    阈值取 150 字：正文极少这么短还以冒号结尾；而真实的短回答（如「好的」）
+    不会以冒号收尾，不会被误杀。
+    """
+    s = text.strip()
+    if not s or len(s) >= 150:
+        return False
+    if s.endswith(("：", ":", "…", "...")):
+        return True
+    return bool(re.match(r"^(让我|我来|我先|接下来|现在|先看|先检查|好的[，,])", s))
+
+
 def extract_latest_answer(
     transcript_lines: list[str],
 ) -> str:
-    """从 transcript 的 jsonl 行中提取「最新一条 assistant 的回答文本」。
+    """从 transcript 的 jsonl 行中提取「最新一轮 assistant 的完整回答文本」。
 
-    规则：
-    - 找到最后一条 user 消息的位置，取它之后**最后一条** assistant 消息的
-      output_text/text 块（只取单条，不拼接所有——否则会把中间进展说明、
-      工具调用间的碎碎念都拼进来，朗读时就是"乱码"）。
+    规则（v2.20 起）：
+    - 找到最后一条 user 消息的位置，取它之后**所有** assistant 文本，
+      过滤掉过渡引子后拼接——这样「分了好几段」的回答不会只读到最后一段。
+    - 若全被过滤，退回最后一条 assistant 文本。
     - 若无 user 消息，退化为「最后一条 assistant 消息的文本」。
     - 返回纯文本（可能为空字符串）。
+
+    v2.19 及以前只取最后一条——当回答被拆成多条正文时，用户听到的只是结尾那段。
 
     这是纯函数：传入行列表，返回字符串，便于单元测试。
     """
@@ -108,10 +130,17 @@ def extract_latest_answer(
             last_user_idx = i
             break
 
-    # 取 user 之后的最后一条 assistant 文本（单条）
-    for role, text in reversed(messages[last_user_idx + 1:]):
-        if role == "assistant" and text:
-            return text
+    # 取 user 之后的 assistant 文本：过滤引子后拼接正文
+    tails = [
+        text
+        for role, text in messages[last_user_idx + 1:]
+        if role == "assistant" and text
+    ]
+    body = [t for t in tails if not _is_lead_in(t)]
+    if body:
+        return "\n\n".join(body)
+    if tails:
+        return tails[-1]
 
     # 退化：最后一条 assistant 消息
     for role, text in reversed(messages):
@@ -126,6 +155,16 @@ def clean_for_speech(text: str) -> str:
     去掉加粗/斜体/代码/标题/列表/链接/表格等 markdown 语法，压缩空白。
     纯函数，便于测试。
     """
+    # HTML 实体反转义：transcript 里偶有 `&lt;服务名&gt;` 这种存储形式（v2.20）。
+    # &nbsp; 是不间断空格，替换成普通空格才能被后面的空白压缩处理。
+    text = html.unescape(text).replace("\u00a0", " ")
+
+    # 尖括号必须去掉（v2.20）：macOS 的 `say` 会把 <...> 当成语音标记（类似 SSML）
+    # 连同内容一起吞掉。实测同一句话「目录约定 ~/services/<服务名>/ …」朗读时长
+    # 从 3.60s 掉到 1.42s——丢了大半，用户听感就是"内容被截断"。
+    # 只删括号本身，保留里面的文字（<服务名> → 服务名）。
+    text = re.sub(r"[<>]", "", text)
+
     # 代码块（```...```）
     text = re.sub(r"```[^`]*```", " ", text, flags=re.DOTALL)
     # 行内代码 `...`

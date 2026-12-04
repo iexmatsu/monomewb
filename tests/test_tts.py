@@ -246,3 +246,50 @@ def test_stop_kills_running_proc(monkeypatch):
     t._current_proc = _FakeProc()
     assert stop() is True
     assert killed == [True]
+
+
+# ---------- v2.20：完整回答 + 尖括号截断 ----------
+
+def test_extract_latest_answer_joins_multiple_body_parts():
+    """回答被拆成多条 assistant 消息时，正文必须全部读出，不能只读最后一段。"""
+    lines = [
+        _mk_line("user", "解释一下"),
+        _mk_line("assistant", "我先看看代码："),
+        _mk_line("assistant", "第一段正文，讲的是原理。"),
+        _mk_line("assistant", "第二段正文，讲的是用法。"),
+    ]
+    got = extract_latest_answer(lines)
+    assert "第一段正文" in got
+    assert "第二段正文" in got
+    assert "我先看看代码" not in got
+
+
+def test_extract_latest_answer_drops_colon_lead_ins():
+    lines = [
+        _mk_line("user", "q"),
+        _mk_line("assistant", "接下来检查 macOS 的 say 调用方式："),
+        _mk_line("assistant", "结论是 say 会吞掉尖括号里的内容。"),
+    ]
+    assert extract_latest_answer(lines) == "结论是 say 会吞掉尖括号里的内容。"
+
+
+def test_extract_latest_answer_falls_back_when_only_lead_ins():
+    """整轮只有引子（回答还没生成完）时，至少返回最后一条，不能返回空。"""
+    lines = [
+        _mk_line("user", "q"),
+        _mk_line("assistant", "让我先检查一下："),
+    ]
+    assert extract_latest_answer(lines) == "让我先检查一下："
+
+
+def test_clean_for_speech_strips_angle_brackets():
+    """say 会把 <...> 当语音标记吞掉（实测 3.6s→1.4s），必须删括号、保留内容。"""
+    out = clean_for_speech("目录 ~/services/<服务名>/ 下的脚本")
+    assert "<" not in out and ">" not in out
+    assert "服务名" in out
+
+
+def test_clean_for_speech_unescapes_html_entities():
+    out = clean_for_speech("路径 &lt;服务名&gt; 以及 a &amp; b")
+    assert "&lt;" not in out and "&amp;" not in out
+    assert "服务名" in out

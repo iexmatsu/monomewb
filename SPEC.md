@@ -656,9 +656,21 @@ monome 某列的「朗读」键，朗读该任务对应会话的**最新完整�
 WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<session_id>.jsonl`，文件名即 `session_id`（与任务 id 的 `hook:` 后缀一致）。
 
 - 每条 `message` 行有 `role`（user/assistant）和 `content`（数组，文本块 `type` 为 `output_text` 或 `text`）。
-- **提取规则**：找到最后一条 `user` 消息，取它之后**最后一条** `assistant` 消息的文本块（只取单条，不拼接所有——否则会把工具调用间的中间进展说明/思考碎碎念都拼进来，朗读时是"乱码"）。
+- **提取规则（v2.20）**：找到最后一条 `user` 消息，取它之后**所有** `assistant` 文本，
+  过滤掉「过渡引子」后拼接。引子判定见 `_is_lead_in()`：长度 <150 且（以 `：`/`:`/`…`
+  结尾，或以「让我/我来/我先/接下来/现在/先看/先检查/好的，」开头）。
+  - 为什么不再「只取最后一条」：WorkBuddy 一次回答常由多条 assistant 消息组成
+    （实测一轮 12 段：11 段 24–78 字的引子 + 1 段 1595 字正文），
+    旧规则在回答被拆成多条正文时**只读到结尾那段**。
+  - 过滤引子而不是全量拼接：避免把「让我先看看…」这类碎碎念念出来。
+  - 若全被过滤（回答还没生成完），退回最后一条，保证不为空。
 - 无 `user` 消息时，退化为最后一条 `assistant` 消息的全部文本。
 - **朗读前清理 markdown**（`clean_for_speech`）：去掉加粗/斜体/代码块/行内代码/标题/列表/链接/表格等语法，压缩空白，避免 SAPI 念出 `**`、`` ` ``、`#` 等符号。
+- **尖括号必须先删掉（v2.20）**：macOS 的 `say` 把 `<...>` 当语音标记整段吞掉——
+  实测「目录约定 ~/services/<服务名>/ …」朗读时长从 3.60s 降到 1.42s（丢 60%）。
+  `clean_for_speech` 用 `re.sub(r"[<>]", "", text)` 只删括号、保留内容（`<服务名>` → `服务名`）。
+  同时先做 `html.unescape`（transcript 里偶有 `&lt;服务名&gt;` 的存储形式）
+  并把 `&nbsp;` 换回普通空格。
 
 | 函数 | 说明 |
 |---|---|
@@ -902,3 +914,4 @@ WorkBuddy 每个会话的 transcript 是 `~/.workbuddy/projects/<project-dir>/<s
 | 2.17 | 2026-10-18 | **arc 水波单独铺开**（14.3）：对照实验（grid/arc 同时显示 0..15 梯度）证实 grid 过渡正常、arc 不正常；用户指出「刷 geekdynake 固件前水波可见、刷后不可见」→ 定位为**固件重写 RGB LED 驱动后亮度表变化**：低段 0~2 **不单调**（最暗比次暗亮）、高段 9~15 饱和。`arc_test_levels()` 是固件函数无法修改，改在发送端绕开：水波改用 `_wave_level()` 把 1..4 线性铺到 **3..9**（对比度 3 级→6 级），其余状态仍走 `ring_level` |
 | 2.18 | 2026-10-18 | **arc.py 清理**：删除死代码 `SEG_EMPTY_BRIGHT`（全项目零引用）；修正两处已过时的注释（`FOCUS_BRIGHT` 仍写"中间 2 颗"、`_RING_CURVE` 仍写"QUEUED 1~4→2~6"）；补模块与 `render_cruise_ring` 文档（亮度不再是逐点透传）；新增 `arc_level(state, raw)` 统一换算入口，把「哪个状态走哪条映射」从渲染循环里收拢；修 `MONOMEWB_RING_CURVE=linear` **不能关闭水波映射**的缺陷（设置形同虚设）。行为与 v2.17 一致，308 测试通过 |
 | 2.19 | 2026-10-18 | **托盘显示设备连接状态**：daemon 每 5 秒把 grid/arc 的连接信息（id / type / dev_port）原子写入 `~/.workbuddy/monomewb-devices.json`（临时文件 + `os.replace`）；托盘读该文件，右键菜单顶部两行显示 `grid monome 128 ✓ :14381`、`arc monome arc G ✓ :12308`，tooltip 显示 `grid ✓ arc ✓`，**图标三态**（绿=齐全 / 琥珀=有设备断开 / 灰=daemon 未跑）。文件超过 12 秒没更新视为过期（daemon 卡死或退出），避免显示过期的“已连接”。两个进程通过文件通信而非 IPC，避免引入端口/协议负担 |
+| 2.20 | 2026-10-31 | **修复朗读只读最后一段 + 尖括号内容被吞**（12.2）：①`extract_latest_answer` 从「只取最后一条 assistant」改为「取最后一条 user 之后所有 assistant 文本，过滤过渡引子后拼接」——实测一轮回答有 12 段 assistant（11 段 24–78 字引子 + 1 段 1595 字正文），旧规则在正文被拆成多条时只读到结尾；新增 `_is_lead_in()` 判定引子（<150 字且冒号结尾或特定开头词），全被过滤时退回最后一条。②`clean_for_speech` 新增尖括号剥离与 HTML 实体反转义——**macOS `say` 会把 `<...>` 当语音标记吞掉**，实测同一句 3.60s→1.42s（丢 60%），只删括号保留内容；同时 `html.unescape` 处理 transcript 里的 `&lt;服务名&gt;`。318 测试通过 |
